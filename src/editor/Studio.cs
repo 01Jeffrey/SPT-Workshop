@@ -166,11 +166,11 @@ namespace Harbor
         w=owner;engine=shared;check=preview;openSaves=goToSaves;stateChanged=changed;navigation=nav;
         using(var s=Assembly.GetExecutingAssembly().GetManifestResourceStream("Studio.xaml"))view=(UserControl)XamlReader.Load(s);
         host.Children.Add(view);
-        string[] sections={"快捷方案","角色属性","技能专精","商人关系","仓库管理","物品目录","仓库移除","物资邮件","战局规则","地图与物资","AI 与首领","死亡与保险","交易与市场","藏身处任务","体能与成长","时间与天气","历史与还原"};
-        string[] glyphs={"\uE734","\uE77B","\uE9D2","\uE716","\uE7B8","\uE710","\uE74D","\uE715","\uE713","\uE707","\uE7C8","\uE73E","\uE7BF","\uE80F","\uE95E","\uE823","\uE81C"};
+        string[] sections={"快捷方案","角色属性","技能专精","商人关系","藏身处设施","仓库管理","物品目录","仓库移除","物资邮件","战局规则","地图与物资","AI 与首领","死亡与保险","交易与市场","藏身处任务","体能与成长","时间与天气","历史与还原"};
+        string[] glyphs={"\uE734","\uE77B","\uE9D2","\uE716","\uE80F","\uE7B8","\uE710","\uE74D","\uE715","\uE713","\uE707","\uE7C8","\uE73E","\uE7BF","\uE80F","\uE95E","\uE823","\uE81C"};
         for(int i=0;i<sections.Length;i++){
             string n=sections[i];
-            if(i==1||i==8||i==16)nav.Children.Add(new Border{Height=1,Background=Col("#303A3D"),Margin=new Thickness(13,4,13,4)});
+            if(i==1||i==9||i==17)nav.Children.Add(new Border{Height=1,Background=Col("#303A3D"),Margin=new Thickness(13,4,13,4)});
             var b=Btn("",()=>Page(n),"Nav");b.Height=29;b.Margin=new Thickness(0,0,0,1);
             var box=new StackPanel{Orientation=Orientation.Horizontal};
             box.Children.Add(new TextBlock{Text=glyphs[i],Style=StyleOf("Ic"),FontSize=14});
@@ -249,6 +249,7 @@ namespace Harbor
         else{
             var rows=Filtered();total=rows.Count;
             L("Intro").Text=page=="仓库管理"?d.stash:total+" 项设置    ·    可按名称和配置字段搜索    ·    右侧箭头可重置单项";
+            if(page=="藏身处设施")L("Intro").Text="开启后应用，再进游戏确认升级。每次升一级，已满级或待确认的设施不显示。";
             if(current*pageSize>=total)current=0;
             string last=null;
             foreach(var f in rows.Skip(current*pageSize).Take(pageSize)){

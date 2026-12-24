@@ -267,6 +267,10 @@ def icon_info(book):
         match=re.fullmatch('/files/handbook/([0-9a-f]{24}[.]png)',cat.get('Icon')or '')
         if match:icons[cat['Id']]=match[1]
     return {x['Id']:icons.get(x.get('ParentId'), '')for x in book['Items']}
+AREA_NAMES = ('通风系统 安全门 卫生间 仓库 发电机 供暖系统 集水器 医疗站 营养站 休息区 工作台 情报中心 '
+              '射击场 图书馆 Scav宝箱 照明系统 荣誉墙 空气过滤单元 太阳能 酿酒器 比特币矿场 '
+              '圣诞树 破损的墙 健身房 武器架 武器架副面 装备架 邪教圈').split()
+
 class Studio:
     def __init__(self,rt,who=''):
         self.rt=rt
@@ -287,6 +291,7 @@ class Studio:
             try:
                 self.player()
                 self.inventory()
+                self.hideout()
             except (KeyError,IndexError,TypeError,AttributeError,ValueError,OSError) as exc:
                 self.fields={key:v for key,v in self.fields.items() if not key.startswith('p/')}
                 self.presets.pop('恢复状态',None)
@@ -442,6 +447,48 @@ class Studio:
             group=name if name!='Btr' else 'BTR 司机'
             for key,label,lo,hi,typ in [('standing','声望',-10,20,'float'),('salesSum','累计交易额',0,2000000000,'int'),('loyaltyLevel','忠诚等级',1,len(levels),'int'),('unlocked','解锁商人',0,1,'bool')]:
                 a('商人关系',group,label,'p',('TradersInfo',tid,key),lo,hi,typ,note='可能由游戏按声望与等级重新计算' if key=='loyaltyLevel' else '')
+    def hideout(self):
+        hideout=self.pmc.get('Hideout')
+        areas=hideout.get('Areas') if isinstance(hideout,dict) else None
+        if not isinstance(areas,list) or not areas:return
+        # Read-only stage metadata participates in the preview fingerprint.
+        path=DB+'hideout/areas.json'
+        try:
+            self.raw[path]=read(self.rt/path)
+            definitions=js(self.raw[path])
+            req(isinstance(definitions,list),'设施表格式错误')
+        except (OSError,ValueError):
+            self.notices.append('无法读取藏身处设施表，已跳过设施升级。')
+            return
+        def unique(rows):
+            index={}
+            for i,row in enumerate(rows):
+                if not isinstance(row,dict) or type(row.get('type')) is not int:continue
+                t=row['type']
+                index[t]=None if t in index else (i,row)
+            return index
+        db=unique(definitions)
+        for t,entry in unique(areas).items():
+            if not entry or not db.get(t) or not 0<=t<len(AREA_NAMES):continue
+            # Seasonal, quest-driven and linked areas are handled by the game.
+            if t in (21,22,25):continue
+            i,area=entry
+            spec=db[t][1]
+            stages=spec.get('stages')
+            level=area.get('level')
+            if spec.get('enabled') is not True or not isinstance(stages,dict):continue
+            if type(level) is not int or level<0 or str(level) not in stages:continue
+            stage=stages.get(str(level+1))
+            if not isinstance(stage,dict) or stage.get('autoUpgrade') is not False:continue
+            building=area.get('constructing')
+            end=area.get('completeTime')
+            if type(building) is not bool or type(end) is not int:continue
+            if (building and end<=time.time()) or (not building and end!=0):continue
+            group='跳过剩余工期' if building else '免材料建造下一级'
+            title=f'{AREA_NAMES[t]}  ·  {level} → {level+1} 级'
+            self.add('藏身处设施',group,title,'p',('Hideout','Areas',i,'completeTime'),
+                typ='bool',virtual=False,tag=group,
+                note='回游戏确认升级' if building else '跳过材料和前置条件，请按正常顺序升级')
     def inventory(self):
         self.inv=inv=self.pmc['Inventory']
         itemdata=read(self.rt/DB/'templates/items.json')
@@ -749,6 +796,15 @@ class Studio:
         for k,val in parsed.items():
             v=self.fields[k];f,path=self.links[k]
             if display(val)==v['value']:continue
+            if path[2:4]==('Hideout','Areas'):
+                # Keep the upgrade pending for SPT's UpgradeComplete handler.
+                # Zero denotes an idle facility. One is an expired Unix timestamp.
+                edits[f][path]=1
+                edits[f][path[:-1]+('constructing',)]=True
+                self.titles[self.who].append(v['title'])
+                changes.append(dict(name=v['group']+' / '+v['title'],old='建造中' if get(self.pmc,path[2:]) else '未开工',
+                                    new='待游戏内确认',file='角色存档'))
+                continue
             if path[-1]=='SavageLockTime':val=0
             if path[-1] in ('overrideCraftTimeSeconds','overrideBuildTimeSeconds'):req(val!=0,'建造与制作时间请使用 -1 或正整数。')
             label=v['group']+' / '+v['title']

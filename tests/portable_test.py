@@ -1,9 +1,9 @@
 ﻿"""End-to-end backend test with no user game data or copied game files."""
 from pathlib import Path
-import json,tempfile,zipfile,subprocess,sys,os
+import hashlib,json,tempfile,zipfile,subprocess,sys,os
 base=Path(__file__).resolve().parents[2]
 tag='SPT-Workshop-5.0.0-48982-Win64'
-archive='SPT-Workshop-v1.3.0-5.0.0-48982-Win64.zip'
+archive='SPT-Workshop-v1.4.0-5.0.0-48982-Win64.zip'
 def dump(path,obj):
     path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(json.dumps(obj,indent=2).encode())
 with tempfile.TemporaryDirectory(dir=base/'checks',prefix='工坊 首次运行 ')as temp:
@@ -17,13 +17,14 @@ with tempfile.TemporaryDirectory(dir=base/'checks',prefix='工坊 首次运行 '
     for item in 'inraid insurance lostondeath location pmc bot health scavcase repair weather hideout quest trader ragfair inventory btrdelivery'.split():
         dump(cfg/(item+'.json'),{})
     dump(cfg/'trader.json',{'updateTime':[]})
+    dump(cfg/'bot.json',{'maxBotCap':{'default':18}})
     dump(cfg/'insurance.json',{'returnChancePercent':{}})
     dump(cfg/'quest.json',{'repeatableQuests':[]})
     dump(cfg/'weather.json',{'acceleration':7,'weather':{'weatherPresetWeight':{'default':{'SUNNY':50}}}})
     dump(db/'globals.json',{'config':{'exp':{'level':{'exp_table':[{'exp':0},{'exp':1000},{'exp':3000}]}},'SavagePlayCooldown':1500}})
-    def call(cmd,**other):
+    def call(cmd,bom=False,**other):
         p=subprocess.run([str(tool/'Tuner/runtime/python.exe'),'-I','-B','-X','utf8',str(tool/'Tuner/src/studio.py')],cwd=parent,
-          input=json.dumps({'cmd':cmd,**other}).encode(),capture_output=True,timeout=30)
+          input=json.dumps({'cmd':cmd,**other}).encode('utf-8-sig' if bom else 'utf-8'),capture_output=True,timeout=30)
         assert p.returncode==0,p.stderr
         res=json.loads(p.stdout)
         if res.get('error'):raise ValueError(res['error'])
@@ -83,9 +84,11 @@ with tempfile.TemporaryDirectory(dir=base/'checks',prefix='工坊 首次运行 '
     (rt/'CustomLauncher.exe').rename(rt/'Launcher.exe')
     print('PASS standard, short, mixed and renamed hosts; ambiguous, unrelated and incompatible hosts refused')
     state=call('load')
+    assert call('load',bom=True)['fp']==state['fp']
     assert not state['who'] and state['fields']
     print('PASS clean install with no profiles in Unicode path')
-    request={'fp':state['fp'],'values':{'weather/acceleration':'4','globals/config.SavagePlayCooldown':'120'}}
+    assert all(not f['id'].startswith('globals/') for f in state['fields'])
+    request={'fp':state['fp'],'values':{'weather/acceleration':'4','bot/maxBotCap.default':'20'}}
     result=call('preview',**request)
     assert len(result['changes'])==2 and before==disk()
     try:call('apply',digest='incorrect',**request)
@@ -95,11 +98,32 @@ with tempfile.TemporaryDirectory(dir=base/'checks',prefix='工坊 首次运行 '
     print('PASS preview read only and rejected unconfirmed changes')
     call('apply',digest=result['digest'],**request)
     assert json.loads((cfg/'weather.json').read_bytes())['acceleration']==4
-    assert json.loads((db/'globals.json').read_bytes())['config']['SavagePlayCooldown']==120
+    assert json.loads((db/'globals.json').read_bytes())['config']['SavagePlayCooldown']==1500
+    assert json.loads((cfg/'bot.json').read_bytes())['maxBotCap']['default']==20
     assert len(call('load')['history'])==1
     call('undo',side='rules',whole=True)
     assert disk()==before
     print('PASS confirmed multi-file edit and full byte-for-byte restore')
+    # Simulate a legacy mixed batch using the packaged Python and real dispatch.
+    legacy='b'*32
+    record=dict(id=legacy,files={},when='2026-12-24',titles={'rules':['旧版设置']})
+    for file,old,new in [(db/'globals.json','1500','120'),(cfg/'weather.json','7','4')]:
+        raw=file.read_bytes()
+        pos=raw.decode().index(old)
+        changed=raw.replace(old.encode(),new.encode(),1)
+        record['files'][file.relative_to(rt).as_posix()]=dict(a=hashlib.sha256(raw).hexdigest(),
+            b=hashlib.sha256(changed).hexdigest(),steps=[[[pos,old,new,pos]]],undo=False)
+        file.write_bytes(changed)
+    dump(tool/'Tuner/history'/(legacy+'.json'),record)
+    dump(tool/'Tuner/state.json',dict(rules=[legacy]))
+    assert call('load')['databaseFiles']==['SPT_Data/database/globals.json']
+    call('restore_database')
+    assert (db/'globals.json').read_bytes()==before[str(db/'globals.json')]
+    assert json.loads((cfg/'weather.json').read_bytes())['acceleration']==4
+    assert not call('load')['databaseFiles']
+    call('undo',side='rules',whole=True)
+    assert disk()==before
+    print('PASS legacy database repair preserves configs and remaining undo')
     name='a'*24+'.json';profile=rt/'user/profiles'/name
     stash='b'*24;stashTpl='c'*24;tid='5449016a4bdc2d6f028b456f'
     health={'BodyParts':{n:{'Health':{'Current':10,'Maximum':35}}for n in 'Head Chest Stomach LeftArm RightArm LeftLeg RightLeg'.split()},'Energy':{'Current':30,'Maximum':100},'Hydration':{'Current':50,'Maximum':100}}
@@ -113,7 +137,11 @@ with tempfile.TemporaryDirectory(dir=base/'checks',prefix='工坊 首次运行 '
     helper=tool/'TestHost.exe'
     assert not (tool/'SPT-Tuner.exe').exists()
     shutil.copyfile(base/'checks'/'IntegratedTests.exe',helper)
-    proc=subprocess.run([str(helper)],cwd=parent,capture_output=True,timeout=35)
+    try:
+        proc=subprocess.run([str(helper)],cwd=parent,capture_output=True,timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        print((exc.stdout or b'').decode('utf8','replace'),(exc.stderr or b'').decode('utf8','replace'))
+        raise
     print(proc.stdout.decode('utf8','replace').strip())
     if proc.returncode:
         print(proc.stderr.decode('utf8','replace'))

@@ -2,7 +2,11 @@
 
 **为 SPT 5.0.0 / EFT 48982 制作的中文 Windows 桌面工具。** 在同一窗口管理模组、调整离线规则、整理仓库，或给自己的 PMC 留一封带物资的系统邮件。写入前可逐项预览，角色与服务端规则可分别撤销。
 
-[下载 Windows 版](https://github.com/01Jeffrey/SPT-Workshop/releases/latest) · [使用和还原指南](docs/guide.txt) · [构建与测试](docs/BUILD.md) · [数据与还原机制](docs/DATA.md) · [参与开发](CONTRIBUTING.md) · [MIT](LICENSE)
+[下载工坊 Windows 版](https://github.com/01Jeffrey/SPT-Workshop/releases/latest) · [使用和还原指南](docs/guide.txt) · [构建与测试](docs/BUILD.md) · [数据与还原机制](docs/DATA.md) · [参与开发](CONTRIBUTING.md) · [MIT](LICENSE)
+
+**游戏本体下载** · [SPT 5.0.0-48982 正式版服务端与客户端（ODDBA 社区）](https://sns.oddba.cn/article/FzQApPqjRDp)
+
+工坊运行包不含游戏本体。已安装对应版本的玩家只需下载工坊。游戏文件由第三方社区提供，下载条件和安装步骤请查看原帖。
 
 ## 实机界面
 

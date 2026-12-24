@@ -18,13 +18,13 @@
 
 已有模组可以在「模组库 → 手动安装」中查看，按 F5 重新扫描。工坊识别 `SPT_Runtime\user\mods` 和 `BepInEx\plugins` 下的模组，同名文件夹按双端显示。核对「详情」中的路径后点「接管」，工坊只登记现有位置，不复制文件。接管后才能统一启停。不同名的两端会分开显示，独立配置不会随之移动。
 
-![模组库显示已启用和已停用的模组，以及手动安装的双端模组和接管按钮](docs/screenshots/mod-library.png)
+![模组库显示已启用和已停用的模组，以及手动安装的双端模组和接管按钮](https://raw.githubusercontent.com/01Jeffrey/SPT-Workshop/490af6afe51aa1a0acc1d583c1badd5029db4ee3/docs/screenshots/mod-library.png)
 
 ### 修改器 · 快捷方案
 
 在同一窗口切换到修改器，选择「新手练习」降低 AI 难度，再叠加「慢速探索」延长战局。点击「预览修改」核对每项变化，确认后才会写入。
 
-![修改器的快捷方案页，展示角色选择、方案保存与载入、新手练习、慢速探索和预览修改按钮](docs/screenshots/quick-presets.png)
+![修改器的快捷方案页，展示角色选择、方案保存与载入、新手练习、慢速探索和预览修改按钮](https://raw.githubusercontent.com/01Jeffrey/SPT-Workshop/490af6afe51aa1a0acc1d583c1badd5029db4ee3/docs/screenshots/quick-presets.png)
 
 ## 使用场景
 

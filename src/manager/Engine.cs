@@ -130,7 +130,8 @@ namespace Harbor
     }
     public class Row {
         public Pack P;
-        public bool Active,Blocked;
+        public bool Active,Blocked,Manual;
+        internal readonly Dictionary<string,string> PluginFiles=new Dictionary<string,string>(Fs.CI);
         public string Problem;
         public string State {get{return Blocked?"需检查":Active?"已启用":String.IsNullOrEmpty(Problem)?"已停用":"有冲突";}}
     }
@@ -151,6 +152,51 @@ namespace Harbor
         public bool Interrupted {get{return Fs.Exists(Pending);}}
         public bool TunerInterrupted {get{string f=Fs.Safe(Home,@"Tuner\pending.json");Fs.Guard(f);return Fs.Exists(f);}}
         public string InstallKey {get;private set;}
+        public string ServerName {get;private set;}
+        public string LauncherName {get;private set;}
+
+        IEnumerable<string> Candidates(string[] known)
+        {
+            foreach(string name in known)yield return name;
+            // Framework can open the directory as soon as EnumerateFiles is called.
+            // Start the fallback scan only after both standard names have failed.
+            foreach(string path in Directory.GetFiles(Runtime,"*.exe")){
+                string name=Path.GetFileName(path);
+                if(!known.Contains(name,Fs.CI))yield return name;
+            }
+        }
+        string ResolveProgram(string role)
+        {
+            string[] known={"SPT."+role+".exe",role+".exe"};
+            string label=role=="Server"?"服务端":"启动器",product="SPT."+role;
+            var matches=new List<string>();
+            var versions=new List<string>();
+            // AppHost retains the managed assembly identity when a distributor renames the exe.
+            foreach(string name in Candidates(known)){
+                bool standard=known.Contains(name,Fs.CI);
+                string path=Path.Combine(Runtime,name);
+                if(!File.Exists(path))continue;
+                if(!standard && (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)continue;
+                Fs.Guard(path);
+#if TEST
+                if(standard)return name;
+#endif
+                var v=FileVersionInfo.GetVersionInfo(path);
+                bool assembly=Fs.CI.Equals(v.OriginalFilename,product+".dll") || Fs.CI.Equals(v.InternalName,product+".dll");
+                bool branded=Fs.CI.Equals(v.ProductName,product);
+                if(standard ? !(branded || assembly) : !(branded && assembly))continue;
+                Fs.Safe(Runtime,name);
+                if(v.FileMajorPart!=5 || v.FileMinorPart!=0 || v.FileBuildPart!=0 || (role=="Server" && v.FilePrivatePart!=0)){
+                    versions.Add(name+" ("+v.FileVersion+")");continue;
+                }
+                if(standard)return name;
+                matches.Add(name);
+            }
+            Fs.Check(matches.Count<=1,"检测到多个改名的 SPT "+label+"，请只保留一个或将所需文件恢复为 "+known[0]+"。");
+            if(matches.Count==1)return matches[0];
+            Fs.Check(versions.Count==0,label+"版本不匹配，仅支持 SPT 5.0.0。检测到 "+String.Join("、",versions));
+            throw new IOException("未找到兼容的 SPT "+label+"。请检查 SPT_Runtime 下的 "+known[0]+" 或 "+known[1]+"。");
+        }
         public void CheckWorkshop(){
             Fs.Check(!TunerInterrupted,"工坊有未完成的操作，请先在「修改器 → 历史与还原」中恢复。");
         }
@@ -176,17 +222,16 @@ namespace Harbor
                 string dir=Fs.Safe(Game,r);Fs.Guard(dir);
                 Fs.Check(!File.Exists(dir),"加载目录被同名文件占用："+r);
             }
-            foreach(string f in new[]{@"SPT_Runtime\Server.exe",@"SPT_Runtime\Launcher.exe","EscapeFromTarkov.exe",
+            foreach(string f in new[]{"EscapeFromTarkov.exe",
                          @"BepInEx\plugins\sptushonka\SPTushonka.Core.dll"}){
                 var p=Fs.Safe(Game,f); Fs.Guard(p); Fs.Check(File.Exists(p),"缺少核心文件："+f);
             }
+            Fs.Check(Directory.Exists(Runtime),"缺少 SPT_Runtime 文件夹，请选择正确的游戏根目录。");
+            ServerName=ResolveProgram("Server");
+            LauncherName=ResolveProgram("Launcher");
 #if !TEST
-            var server=FileVersionInfo.GetVersionInfo(Path.Combine(Runtime,"Server.exe"));
             var eft=FileVersionInfo.GetVersionInfo(Path.Combine(Game,"EscapeFromTarkov.exe"));
-            var launcher=FileVersionInfo.GetVersionInfo(Path.Combine(Runtime,"Launcher.exe"));
-            Fs.Check(server.FileMajorPart==5 && server.FileMinorPart==0 && server.FileBuildPart==0 && server.FilePrivatePart==0 &&
-                eft.FileMajorPart==1 && eft.FileMinorPart==3 && eft.FileBuildPart==5 && eft.FilePrivatePart==48982 &&
-                launcher.FileMajorPart==5 && launcher.FileMinorPart==0 && launcher.FileBuildPart==0,
+            Fs.Check(eft.FileMajorPart==1 && eft.FileMinorPart==3 && eft.FileBuildPart==5 && eft.FilePrivatePart==48982,
                 "版本不匹配，已暂停写入。仅支持 SPT 5.0.0 / 48982。");
             var core=Fs.Safe(Runtime,@"SPT_Data\configs\core.json");
             var settings=Fs.Read<Dictionary<string,object>>(core);
@@ -196,17 +241,34 @@ namespace Harbor
             if(InstallKey==null)InstallKey=key;
             Fs.Check(InstallKey==key,"游戏目录已被替换，已停止操作。请重新打开工具核对安装。");
         }
+        IEnumerable<string> ProgramNames(string role,string selected)
+        {
+            return new[]{role,"SPT."+role,Path.GetFileNameWithoutExtension(selected)}
+                .Where(n=>!String.IsNullOrEmpty(n)).Distinct(Fs.CI);
+        }
+        public bool LocalServer()
+        {
+            if(String.IsNullOrEmpty(ServerName))return false;
+            foreach(var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ServerName)))using(p){
+                try{if(Fs.CI.Equals(p.MainModule.FileName,Path.Combine(Runtime,ServerName)))return true;}
+                catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
+            }
+            return false;
+        }
         public string Running()
         {
             var names=new List<string>();
-            foreach(string name in new[]{"Server","Launcher","SPT.Server","SPT.Launcher","EscapeFromTarkov","EscapeFromTarkov_BE"}){
+            var servers=ProgramNames("Server",ServerName).ToArray();
+            var launchers=ProgramNames("Launcher",LauncherName).ToArray();
+            foreach(string name in servers.Concat(launchers).Concat(new[]{"EscapeFromTarkov","EscapeFromTarkov_BE"})){
+                var role=servers.Contains(name,Fs.CI)?"Server":launchers.Contains(name,Fs.CI)?"Launcher":name;
                 foreach(var p in Process.GetProcessesByName(name))using(p){
                     try{
                         var module=p.MainModule;if(module==null)continue;
                         string filename=module.FileName;
                         if(!String.IsNullOrEmpty(filename) && !filename.StartsWith(Game+"\\",StringComparison.OrdinalIgnoreCase))continue;
                     }catch(InvalidOperationException){continue;}catch(System.ComponentModel.Win32Exception){}
-                    if(!names.Contains(name))names.Add(name);
+                    if(!names.Contains(role))names.Add(role);
                 }
             }
             return String.Join("、",names);
@@ -278,20 +340,6 @@ namespace Harbor
                 }
             }
             return list.OrderByDescending(r=>r.Active).ThenBy(r=>r.P.Title).ToList();
-        }
-        public List<string> External(List<Row> rows)
-        {
-            var managed=new HashSet<string>(rows.Where(r=>r.Active).SelectMany(r=>r.P.Parts.Select(u=>Target(u))),Fs.CI);
-            var result=new List<string>();
-            foreach(string a in new[]{"client","server"}){
-                string root=Fs.Safe(Game,Areas[a]);Fs.Guard(root);
-                if(!Directory.Exists(root))continue;
-                foreach(var file in Directory.EnumerateFileSystemEntries(root)){
-                    if(a=="client" && Fs.CI.Equals(Path.GetFileName(file),"sptushonka"))continue;
-                    if(!managed.Contains(file))result.Add(Areas[a]+"\\"+Path.GetFileName(file));
-                }
-            }
-            return result;
         }
         public void Isolate(string id)
         {

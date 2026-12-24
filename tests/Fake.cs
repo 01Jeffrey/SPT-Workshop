@@ -10,7 +10,7 @@ class Fixture
         var runtime=AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
         if(!runtime.EndsWith(@"\fake-game\SPT_Runtime") || runtime!=Environment.CurrentDirectory)return 1;
         var signal=Path.Combine(runtime,"launcher-observed.txt");
-        if(Path.GetFileName(Assembly.GetExecutingAssembly().Location)=="Launcher.exe"){
+        if(Path.GetFileName(Assembly.GetExecutingAssembly().Location).EndsWith("Launcher.exe")){
             File.WriteAllText(signal,File.Exists("ready.flag")?"ready":"early");return 0;
         }
         Thread.Sleep(1550);

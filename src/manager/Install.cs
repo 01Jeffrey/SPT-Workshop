@@ -80,7 +80,7 @@ namespace Harbor
                         }
                         Save(e);return e;
                     }catch(OperationCanceledException){throw;}
-                    catch(Exception ex){MessageBox.Show(ex.Message+"\n\n工具和游戏须在同一 NTFS 分区的不同文件夹内。请选择可写的短路径。","检查游戏安装",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
+                    catch(Exception ex){MessageBox.Show(ex.Message,"检查游戏安装",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
                 }
             }
         }

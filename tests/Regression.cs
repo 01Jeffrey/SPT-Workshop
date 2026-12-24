@@ -19,11 +19,64 @@ namespace Harbor {
     static void Fake(string game){
         foreach(string f in new[]{"EscapeFromTarkov.exe",@"SPT_Runtime\Server.exe",@"SPT_Runtime\Launcher.exe",@"BepInEx\plugins\sptushonka\SPTushonka.Core.dll"})Put(Path.Combine(game,f));
     }
+    static void ManualMods(string root){
+        string game=root+@"\manual-game",home=root+@"\manual-tool";
+        Fake(game);Directory.CreateDirectory(home);
+        var engine=Install.ValidateAt(home,game,null);
+        string server=game+@"\SPT_Runtime\user\mods",client=game+@"\BepInEx\plugins";
+        string left=server+@"\Shared",right=client+@"\Shared",single=client+@"\Single.dll";
+        Put(left+@"\Server.dll");Put(left+@"\config.json","custom");
+        Put(right+@"\Nested\Client.dll");Put(single);
+        Put(server+@"\order.json");Put(server+@"\README.txt");Put(client+@"\images\not-a-mod.png");
+        Put(game+@"\BepInEx\config\Shared.cfg","separate");
+        string before=Fs.Identity(left),second=Fs.Identity(right);
+        var list=engine.External(engine.Scan());
+        var pair=list.Single(r=>r.P.Category=="双端");
+        OK(list.Count==2 && pair.P.Count==3 && list.All(r=>r.Manual && r.Problem==null)
+            && !engine.Scan().Any(),"read-only manual discovery groups matching folders and filters non-mod files");
+        engine.Emergency();
+        OK(Fs.Identity(left)==before && Fs.Identity(right)==second && File.Exists(single),"unmanaged files survive emergency disable");
+        var one=list.Single(r=>r.P.Category=="客户端");
+        File.Move(single,single+".old");Put(single);
+        Refuse(()=>engine.Adopt(one),"replaced manual DLL refused after scan");
+        File.Move(left+@"\Server.dll",root+@"\oldServer.dll");
+        Put(left+@"\Server.dll");
+        Refuse(()=>engine.Adopt(pair),"same-size DLL replaced inside a manual folder refused");
+        pair=engine.External(engine.Scan(),"Shared").Single();
+        OK(pair.P.Category=="双端" && pair.P.Count==3,"targeted rescan checks both loaders");
+        engine.Adopt(pair);
+        var adopted=engine.Scan().Single();
+        OK(adopted.Active && Fs.Identity(left)==before && Fs.Identity(right)==second &&
+            engine.External(engine.Scan()).Count==1,"in-place adoption retains both NTFS identities, no duplicates");
+        Refuse(()=>engine.Adopt(pair),"same mod cannot be adopted twice");
+        var ids=new[]{adopted.P.Id};
+        engine.FailAt=1;
+        Refuse(()=>engine.Change(ids,false),"interrupted adopted mod disable rolls back");
+        engine.FailAt=-1;
+        OK(Fs.Identity(left)==before && Fs.Identity(right)==second,"both manual sides recovered together");
+        engine.Change(ids,false);
+        OK(!Directory.Exists(left) && !Directory.Exists(right) && File.Exists(single)
+            && File.ReadAllText(game+@"\BepInEx\config\Shared.cfg")=="separate","adopted disable leaves unrelated plugins and settings");
+        Put(left+@"\foreign.dll");
+        var conflict=engine.External(engine.Scan()).Single(x=>x.P.Title=="Shared");
+        Refuse(()=>engine.Adopt(conflict),"conflicting unowned folder is not adopted");
+        Directory.Move(left,root+@"\parked");
+        engine.Change(ids,true);
+        OK(Fs.Identity(left)==before && Fs.Identity(right)==second && File.ReadAllText(left+@"\config.json")=="custom",
+            "adopted pair re-enabled with its original config");
+        engine.Adopt(engine.External(engine.Scan()).Single());
+        OK(engine.Scan().Count(r=>r.Active)==2 && !engine.External(engine.Scan()).Any(),"loose client DLL adopted");
+        Put(server+@"\Unsupported\mod.dll");Put(server+@"\Unsupported\setup.exe");Put(server+@"\BadLayout.dll");
+        var problems=engine.External(engine.Scan());
+        OK(problems.Count==2 && problems.All(r=>r.Problem!=null),"unsupported scripts and misplaced server DLL flagged");
+        Refuse(()=>engine.Adopt(problems.First()),"unsafe entry cannot be adopted");
+    }
     public static void Main(){
         string root=Fs.Safe(AppDomain.CurrentDomain.BaseDirectory,"cases-"+Fs.Id().Substring(0,8));
         Fs.Check(!Fs.Exists(root),"test folder exists");
         Directory.CreateDirectory(root);
         try{
+        ManualMods(root);
         string g=root+@"\新 游戏 [甲] #1",h=root+@"\工具 版本 β",b=root+@"\游戏 B";
         Directory.CreateDirectory(h);Fake(g);Fake(b);
         Refuse(()=>Install.ValidateAt(h,@"C:game",null),"drive-relative binding refused");

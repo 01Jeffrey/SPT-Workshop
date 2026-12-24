@@ -3,7 +3,7 @@ from pathlib import Path
 import json,tempfile,zipfile,subprocess,sys,os
 base=Path(__file__).resolve().parents[2]
 tag='SPT-Workshop-5.0.0-48982-Win64'
-archive='SPT-Workshop-v1.2.1-5.0.0-48982-Win64.zip'
+archive='SPT-Workshop-v1.3.0-5.0.0-48982-Win64.zip'
 def dump(path,obj):
     path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(json.dumps(obj,indent=2).encode())
 with tempfile.TemporaryDirectory(dir=base/'checks',prefix='工坊 首次运行 ')as temp:
@@ -35,12 +35,16 @@ with tempfile.TemporaryDirectory(dir=base/'checks',prefix='工坊 首次运行 '
             if p.returncode:
                 for f in tool.rglob('error.txt'):print(f.read_text(encoding='utf-8'))
                 raise AssertionError(name+' failed')
-    def stub(path,version):
+    def stub(path,version,product=''):
         source=parent/'fake-version.cs'
-        source.write_text('[assembly:System.Reflection.AssemblyFileVersion("'+version+'")] class Empty {static void Main(){}}',encoding='utf8')
+        source.write_text('[assembly:System.Reflection.AssemblyProduct("'+product+'")][assembly:System.Reflection.AssemblyFileVersion("'+version+'")] class Empty {static void Main(){}}',encoding='utf8')
         compiler=Path(os.environ['SystemRoot'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
         subprocess.run([str(compiler),'/nologo','/target:winexe','/out:'+str(path),str(source)],check=True,cwd=parent)
-    stub(game/'EscapeFromTarkov.exe','1.3.5.48982');stub(rt/'Server.exe','5.0.0.0');stub(rt/'Launcher.exe','5.0.0.0')
+    stub(game/'EscapeFromTarkov.exe','1.3.5.48982')
+    for role in ['Server','Launcher']:
+        dll=rt/('SPT.'+role+'.dll')
+        stub(dll,'5.0.0.0','SPT.'+role)
+        dll.rename(rt/(role+'.exe'))
     plugin=game/'BepInEx/plugins/sptushonka/SPTushonka.Core.dll'
     plugin.parent.mkdir(parents=True);plugin.write_bytes(b'fixture')
     def identity(path):
@@ -54,6 +58,30 @@ with tempfile.TemporaryDirectory(dir=base/'checks',prefix='工坊 首次运行 '
     before=disk();verify_apps()
     assert not (rt/'user').exists() and before==disk()
     print('PASS production executables load an empty installation without writing to game')
+    def idle_check(accepted):
+        result=subprocess.run([str(tool/'SPT-ModManager.exe'),'--idle'],cwd=parent,timeout=12)
+        assert (result.returncode==0)==accepted, (accepted,result.returncode)
+    (rt/'Server.exe').rename(rt/'SPT.Server.exe')
+    idle_check(True)
+    (rt/'Launcher.exe').rename(rt/'SPT.Launcher.exe')
+    verify_apps()
+    (rt/'SPT.Server.exe').rename(rt/'MyLocalServer.exe')
+    (rt/'SPT.Launcher.exe').rename(rt/'CustomLauncher.exe')
+    idle_check(True)
+    (rt/'Backup.exe').write_bytes((rt/'MyLocalServer.exe').read_bytes())
+    idle_check(False)
+    (rt/'Backup.exe').rename(rt/'SPT.Server.exe')
+    idle_check(True)
+    (rt/'SPT.Server.exe').unlink()
+    (rt/'MyLocalServer.exe').rename(rt/'Server.disabled')
+    stub(rt/'Server.exe','5.0.0.0','Unrelated')
+    idle_check(False)
+    stub(rt/'Server.exe','5.0.1.0','SPT.Server')
+    idle_check(False)
+    (rt/'Server.exe').unlink()
+    (rt/'Server.disabled').rename(rt/'Server.exe')
+    (rt/'CustomLauncher.exe').rename(rt/'Launcher.exe')
+    print('PASS standard, short, mixed and renamed hosts; ambiguous, unrelated and incompatible hosts refused')
     state=call('load')
     assert not state['who'] and state['fields']
     print('PASS clean install with no profiles in Unicode path')

@@ -8,7 +8,7 @@ $root=$PSScriptRoot
 $initial=Get-Location
 $prev=@{}
 if(!$IsWindows -or $PSVersionTable.PSVersion.Major -lt 7){throw 'Use PowerShell 7 on Windows x64.'}
-if($Test -and (Get-Process -Name Server,Launcher,EscapeFromTarkov,SPT-ModManager,应急停用,TestHost -ErrorAction SilentlyContinue)){throw 'Close SPT and Workshop before testing.'}
+if($Test -and (Get-Process -Name Server,Launcher,SPT.Server,SPT.Launcher,EscapeFromTarkov,SPT-ModManager,应急停用,TestHost -ErrorAction SilentlyContinue)){throw 'Close SPT and Workshop before testing.'}
 if($DatabaseGame -and !$Test){throw 'Use -DatabaseGame with -Test.'}
 if($DatabaseGame){
     $databasePath=(Resolve-Path -LiteralPath $DatabaseGame).ProviderPath
@@ -63,7 +63,7 @@ try{
     }
     Invoke-WorkshopPython '.\Tuner\src\package.py'
     if($Test){Invoke-WorkshopPython '.\Tuner\src\portable_test.py'}
-    $archive=Get-Item -LiteralPath '.\SPT-Workshop-v1.2.1-5.0.0-48982-Win64.zip'
+    $archive=Get-Item -LiteralPath '.\SPT-Workshop-v1.3.0-5.0.0-48982-Win64.zip'
     if(!(Test-Path -LiteralPath $dist)){New-Item -ItemType Directory -Path $dist | Out-Null}
     if((Get-Item -LiteralPath $dist).LinkType){throw 'Unexpected output link'}
     $target=Join-Path $dist $archive.Name

@@ -35,6 +35,116 @@ namespace Harbor
                 else AddInput(list,path.Substring(root.Length+1),new FileInfo(path).Length,()=>File.OpenRead(path));
             }
         }
+        static void CheckPayload(string path)
+        {
+            Fs.Check(!Regex.IsMatch(path,@"\.(exe|com|bat|ps1|cmd|psm1|js|vbs|scr|url|lnk|msi|hta|reg|sys|pif|wsf)$",RegexOptions.IgnoreCase),
+                "包含不支持的外部脚本或程序："+path);
+        }
+        class ManualFiles
+        {
+            public int Count;
+            public long Size;
+            public bool Legacy;
+            public string Issue;
+            public readonly Dictionary<string,string> Plugins=new Dictionary<string,string>(Fs.CI);
+        }
+        void ReadManualFiles(FileSystemInfo entry,string root,string storage,ManualFiles files)
+        {
+            Fs.Check((entry.Attributes & FileAttributes.ReparsePoint)==0,"不支持链接："+entry.FullName);
+            var directory=entry as DirectoryInfo;
+            if(directory!=null){
+                Fs.Check(directory.FullName.Length<245,"模组目录过长，请缩短路径。");
+                Fs.Name(directory.Name);
+                foreach(var child in directory.EnumerateFileSystemInfos())ReadManualFiles(child,root,storage,files);
+                return;
+            }
+            var file=(FileInfo)entry;
+            string relative=file.FullName.Substring(root.Length+1);
+            if(Fs.CI.Equals(file.Extension,".dll"))
+                files.Plugins[relative]=Fs.Identity(file.FullName)+":"+file.LastWriteTimeUtc.Ticks;
+            if(Fs.CI.Equals(relative,"package.json"))files.Legacy=true;
+            files.Count++;
+            files.Size+=file.Length;
+            Fs.Check(files.Count<=15000,"文件数量超过 15000，无法接管。");
+            if(files.Issue!=null)return;
+            try{
+                Fs.Check(file.Length<=2147483648L,"单个文件超过 2 GB，无法接管。");
+                Fs.Check(file.FullName.Length<245 && storage.Length+relative.Length+1<245,"模组路径过长，请缩短路径。");
+                Fs.Name(file.Name);
+                CheckPayload(relative);
+            }catch(IOException ex){files.Issue=ex.Message;}
+        }
+        public List<Row> External(List<Row> rows,string selectedName=null)
+        {
+            var live=new HashSet<string>(rows.Where(r=>r.Active).SelectMany(r=>r.P.Parts).Select(Target),Fs.CI);
+            var known=new HashSet<string>(rows.SelectMany(r=>r.P.Parts).Select(Target),Fs.CI);
+            var found=new Dictionary<string,Row>(Fs.CI);
+            foreach(string area in new[]{"server","client"}){
+                var root=Fs.Safe(Game,Areas[area]);Fs.Guard(root);
+                if(!Directory.Exists(root))continue;
+                foreach(var entry in new DirectoryInfo(root).EnumerateFileSystemInfos()){
+                    string name=entry.Name,path=entry.FullName;
+                    if(selectedName!=null && !Fs.CI.Equals(selectedName,name))continue;
+                    if(live.Contains(path) || name.StartsWith("sptushonka",StringComparison.OrdinalIgnoreCase))continue;
+                    bool folder=entry is DirectoryInfo;
+                    if(!folder && !Fs.CI.Equals(Path.GetExtension(name),".dll"))continue;
+                    var part=new Unit{Area=area,Name=name,Folder=folder};
+                    var files=new ManualFiles();
+                    string issue=null;
+                    try{
+                        CheckPart(area,name);
+                        part.Key=Fs.Identity(Target(part));
+                        string storage=Fs.Safe(Library,new string('0',32)+@"\payload\"+area);
+                        ReadManualFiles(entry,folder?path:root,folder?Fs.Safe(storage,name):storage,files);
+                        if(files.Plugins.Count==0){
+                            if(area!="server" || !files.Legacy)continue;
+                            throw new IOException("未发现 DLL，请确认这是适配 SPT 5.0 的服务端模组。");
+                        }
+                        Fs.Check(area!="server" || folder,"服务端 DLL 应放在 user\\mods 下单独的模组文件夹里。");
+                        Fs.Check(!known.Contains(path),"库中已有相同路径的记录，请先核对并归档冲突的旧版。");
+                        issue=files.Issue;
+                    }catch(IOException ex){issue=ex.Message;}
+                     catch(UnauthorizedAccessException ex){issue=ex.Message;}
+                    Row row;
+                    if(!found.TryGetValue(name,out row)){
+                        row=new Row{Manual=true,P=new Pack{Title=name}};
+                        found.Add(name,row);
+                    }
+                    row.P.Parts.Add(part);
+                    row.P.Count+=files.Count;row.P.Size+=files.Size;
+                    foreach(var plugin in files.Plugins)row.PluginFiles[area+"\\"+plugin.Key]=plugin.Value;
+                    if(issue!=null)row.Problem=issue;
+                }
+            }
+            return found.Values.OrderBy(r=>r.P.Title).ToList();
+        }
+        public void Adopt(Row selected)
+        {
+            Ready();
+            Fs.Check(selected.Manual && selected.Problem==null,"请选择可接管的手动模组。");
+            var expected=selected.P;
+            var actual=External(Scan(),expected.Title).SingleOrDefault();
+            Fs.Check(actual!=null && actual.Problem==null && actual.P.Size==expected.Size && actual.P.Count==expected.Count
+                && actual.PluginFiles.Count==selected.PluginFiles.Count && !actual.PluginFiles.Except(selected.PluginFiles).Any()
+                && actual.P.Parts.Count==expected.Parts.Count && actual.P.Parts.All(a=>expected.Parts.Any(b=>
+                    Fs.CI.Equals(a.Relative,b.Relative) && a.Folder==b.Folder && a.Key==b.Key)),
+                "该模组已变化或已被接管。请刷新模组库后重新核对。");
+            var p=actual.P;
+            p.Id=Fs.Id();p.Added=DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+            var stage=Fs.Safe(Home,@"Inbox\"+p.Id);
+            Fs.Guard(stage);Fs.Check(!Fs.Exists(stage),"暂存目录冲突");
+            Directory.CreateDirectory(stage);
+            try{
+                Fs.Write(Path.Combine(stage,"manifest.json"),p);
+                Ready();
+                Fs.Check(Inspect(p).Active,"接管前文件发生变化，请刷新后重试。");
+                Directory.Move(stage,Package(p.Id));
+            }catch{
+                try{Fs.Tree(stage);Directory.Delete(stage,true);}catch{}
+                throw;
+            }
+            Log("接管并保持启用    "+p.Title+"    "+p.Category);
+        }
         public Pack Import(string source,string manualSide=null)
         {
             Ready();
@@ -107,8 +217,7 @@ namespace Harbor
                     if(wrapped && !f.Path.Contains("\\") && Note(f.Path))continue;
                     tail=wrapped?f.Path:title+"\\"+f.Path;
                 }
-                Fs.Check(!Regex.IsMatch(tail,@"\.(exe|com|bat|ps1|cmd|psm1|js|vbs|scr|url|lnk|msi|hta|reg|sys|pif|wsf)$",RegexOptions.IgnoreCase),
-                    "包含不支持的外部脚本或程序："+tail);
+                CheckPayload(tail);
                 string name=tail.Split('\\')[0]; CheckPart(area,name);
                 f.Dest=area+"\\"+tail;
                 Fs.Check(outputs.Add(f.Dest),"包内有同名路径："+tail);

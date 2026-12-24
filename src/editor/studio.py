@@ -792,13 +792,11 @@ class Studio:
 
 
 def idle():
-    import subprocess,csv
+    import subprocess
     req(not (HOME.parent/'pending.json').exists(),'请先在模组管理器回退中断的模组操作。')
-    result=subprocess.run([str(Path(os.environ['SystemRoot'])/'System32/tasklist.exe'),'/fo','csv','/nh'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=0x08000000,timeout=12,check=True)
-    running={row[0].lower()for row in csv.reader(result.stdout.decode('mbcs','replace').splitlines()) if row}
-    if running.intersection({'server.exe','launcher.exe','spt.server.exe','spt.launcher.exe','escapefromtarkov.exe','escapefromtarkov_be.exe'}):
-        helper=HOME.parent/'SPT-ModManager.exe';guard(helper)
-        req(subprocess.run([str(helper),'--idle'],creationflags=0x08000000,timeout=12).returncode==0,'请先正常退出本目录的游戏、服务端和启动器。')
+    # Use the same path and process checks as the launcher, including renamed executables.
+    helper=HOME.parent/'SPT-ModManager.exe';guard(helper)
+    req(subprocess.run([str(helper),'--idle'],creationflags=0x08000000,timeout=12).returncode==0,'请核对游戏安装，并正常退出本目录的游戏、服务端和启动器。')
     req(js(read(ROOT/CFG/'core.json')).get('compatibleTarkovVersion')=='1.3.5.1.48982','游戏版本不匹配。')
     verify_root()
 def verify_root():

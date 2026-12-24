@@ -64,7 +64,7 @@ namespace Harbor
             }
         }
         List<Row> rows=new List<Row>(),archives=new List<Row>();
-        List<string> outside=new List<string>();
+        List<Row> outside=new List<Row>();
         List<SavePoint> points=new List<SavePoint>();
         class PlayerFile {
             public string File {get;set;}
@@ -150,6 +150,7 @@ namespace Harbor
                 int n=i;Click("Nav"+n,()=>{filter=0;Find<TextBox>("Search").Clear();Page(n);Reload();});
                 Click("Filter"+n,()=>{filter=n;Render();});
             }
+            Click("Filter4",()=>{filter=4;Render();});
             T("GamePath").Text=e.Game;B("OpenGame").ToolTip=e.Game;
             Click("Workshop",()=>SwitchMode(true));
             Click("ModMode",()=>SwitchMode(false));
@@ -187,6 +188,8 @@ namespace Harbor
             page=index;
             for(int i=0;i<4;i++)Select(B("Nav"+i),i==page);
             Show("Imports",page==0); Show("ShowData",page>=2);
+            Show("Filter4",page==0);
+            if(page!=0 && filter==4)filter=0;
             Show("LibraryPanel",page<2);Show("RecoveryPanel",page==2);Show("LogPanel",page==3);
             T("TitleText").Text=new[]{"模组库","已归档","还原与存档","操作记录"}[page];
             Show("Notice",false);
@@ -218,7 +221,7 @@ namespace Harbor
                 if(e.Interrupted)Info("有未完成的移动，请进入「还原与存档」回退中断操作。",true);
                 else if(e.TunerInterrupted)Info("工坊写入曾中断。请切换到「修改器 → 历史与还原」恢复，再启动游戏。",true);
                 else if(rows.Any(r=>r.Blocked))Info("模组记录异常，启动已暂停。请先到「还原与存档」点「全部停用」，再核对异常记录。",true);
-                else if(outside.Count>0 && page==0)Info("发现 "+outside.Count+" 个非本管理器安装的项目，仍可能加载。可在「还原与存档」查看。",true);
+                else if(outside.Any(r=>r.Problem!=null) && page==0)Info("部分手动安装的模组需要检查。请在「手动安装」中查看详情。",true);
                 Render();
             }catch(Exception ex){Info("检查失败，已暂停操作。"+Error(ex),true);if(preview)throw;}
             Status();
@@ -235,28 +238,31 @@ namespace Harbor
             B("Launcher").IsEnabled=safe && !launcher && !game && !starting && server;
             B("Folder").IsEnabled=B("Import").IsEnabled=B("Pick").IsEnabled=ready && idle && !starting;
             string label=!safe?"需要检查":starting?"正在等待服务端就绪":game?"游戏运行中":launcher?"启动器已打开":server?"服务端运行中":idle?"可以启动":"检测到运行中的程序";
-            string note=!safe?"请检查上方提示":starting?"就绪后会自动打开启动器":!idle?"启停模组前请先退出相关程序":"将加载 "+rows.Count(r=>r.Active)+" 个已启用模组";
+            string note=!safe?"请检查上方提示":starting?"就绪后会自动打开启动器":!idle?"启停模组前请先退出相关程序":
+                "受管启用 "+rows.Count(r=>r.Active)+" 个"+(outside.Count==0?"":"    ·    手动安装 "+outside.Count+" 个");
             if(DraftCount>0 && safe && idle && !starting)note="修改器有 "+DraftCount+" 项草稿，启动仅加载已写入的设置。";
             T("Status").Text=label;T("StatusNote").Text=note;
             Find<System.Windows.Shapes.Ellipse>("Dot").Fill=Color(safe?"#8BE2BD":"#F3C985");
         }
         void Render()
         {
-            T("Subtitle").Text=new[]{"已启用 "+rows.Count(r=>r.Active)+" 个     /     共 "+rows.Count+" 个模组",
+            T("Subtitle").Text=new[]{"受管启用 "+rows.Count(r=>r.Active)+" 个   /   手动安装 "+outside.Count+" 个   /   共 "+(rows.Count+outside.Count)+" 个",
                 "归档的模组不会加载，随时可以移回库中。","模组和角色进度可以分开还原。","按时间倒序显示最近 250 条本地记录。"}[page];
             if(page>=2)return;
             string query=Find<TextBox>("Search").Text.Trim();
             Show("Hint",query.Length==0);
-            for(int i=0;i<4;i++)Select(B("Filter"+i),i==filter);
+            for(int i=0;i<5;i++)Select(B("Filter"+i),i==filter);
             var list=Find<StackPanel>("Rows"); list.Children.Clear();
-            string cat=new[]{"全部","服务端","客户端","双端"}[filter];
-            var all=page==0?rows:archives;
-            foreach(var row in all.Where(x=>(filter==0 || x.P.Category==cat) && x.P.Title.IndexOf(query,StringComparison.OrdinalIgnoreCase)>=0))list.Children.Add(Item(row));
+            string cat=new[]{"全部","服务端","客户端","双端","手动安装"}[filter];
+            var all=page==0?rows.Concat(outside).ToList():archives;
+            foreach(var row in all.Where(x=>(filter==0 || (filter==4?x.Manual:x.P.Category==cat)) &&
+                x.P.Title.IndexOf(query,StringComparison.OrdinalIgnoreCase)>=0))list.Children.Add(Item(row));
             Show("ListScroll",list.Children.Count!=0);Show("Empty",list.Children.Count==0);
             bool clear=all.Count==0;
-            T("EmptyTitle").Text=clear?(page==0?"拖入你的第一个模组":"这里还没有归档模组"):"没有匹配的模组";
-            T("EmptyNote").Text=clear?(page==0?"支持 ZIP、文件夹和 DLL。导入后默认停用，启用时才写入游戏目录。":"停用后可将模组移到这里，随时可以取回。"):"试试其他关键词，或切换到「全部」。";
-            Show("Pick",page==0 && clear);
+            bool noManual=filter==4 && outside.Count==0;
+            T("EmptyTitle").Text=noManual?"没有未接管的模组":clear?(page==0?"拖入你的第一个模组":"这里还没有归档模组"):"没有匹配的模组";
+            T("EmptyNote").Text=noManual?@"检查 SPT_Runtime\user\mods 和 BepInEx\plugins 后按 F5 刷新。":clear?(page==0?"支持 ZIP、文件夹和 DLL。导入后默认停用，启用时才写入游戏目录。":"停用后可将模组移到这里，随时可以取回。"):"试试其他关键词，或切换到「全部」。";
+            Show("Pick",page==0 && clear && !noManual);
             Find<ScrollViewer>("ListScroll").ScrollToTop();
         }
         Button ActionButton(string text,string style,Action fn)
@@ -269,7 +275,9 @@ namespace Harbor
         {
             Pack p=row.P;
             var d=new DockPanel();var box=new Border{Style=(Style)w.FindResource("Card"),Child=d,Padding=new Thickness(16,13,14,13),Margin=new Thickness(0,0,6,9)};
-            if(row.Blocked){
+            if(row.Manual){
+                if(row.Problem==null)d.Children.Add(ActionButton("接管","Primary",()=>Adopt(row)));
+            }else if(row.Blocked){
                 if(page==0)d.Children.Add(ActionButton("隔离记录","Quiet",()=>{
                     if(Confirm("将异常记录和仍在库内的文件移到工具的 Quarantine 目录。不会移动或删除游戏内的文件，未识别的模组仍可能加载。请先用「全部停用」撤回可识别的部分。\n\n确认隔离这条记录吗？","隔离异常记录"))
                         Work("正在隔离记录",()=>e.Isolate(p.Id),"已隔离异常记录，请检查「还原与存档」列出的未接管项目。");
@@ -288,16 +296,26 @@ namespace Harbor
             var desc=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
             desc.Children.Add(new TextBlock{Text=p.Title,ToolTip=p.Title,FontSize=15,FontWeight=FontWeights.Bold,TextTrimming=TextTrimming.CharacterEllipsis});
             var line=new TextBlock{FontSize=12,Foreground=Color("#9FADB3"),Margin=new Thickness(0,6,0,0),TextTrimming=TextTrimming.CharacterEllipsis};
-            line.Inlines.Add(new System.Windows.Documents.Run(row.Blocked?"需检查":page==1?"已归档":row.State){Foreground=Color(row.Problem!=null?"#F4CE8C":row.Active?"#8BE2BD":"#A4B6BC")});
+            string state=row.Manual?(row.Problem==null?"手动安装 · 未接管":"手动安装 · 需检查"):row.Blocked?"需检查":page==1?"已归档":row.State;
+            line.Inlines.Add(new System.Windows.Documents.Run(state){Foreground=Color(row.Problem!=null?"#F4CE8C":row.Manual?"#A7D4F0":row.Active?"#8BE2BD":"#A4B6BC")});
             line.Inlines.Add("     ·     "+p.Count+" 个文件     ·     "+Engine.Bytes(p.Size));desc.Children.Add(line);
             d.Children.Add(desc);return box;
         }
         string Locations(Pack p){return String.Join("\n",p.Parts.Take(12).Select(u=>"  "+Engine.Areas[u.Area]+"\\"+u.Name))+(p.Parts.Count>12?"\n  … 共 "+p.Parts.Count+" 个位置":"");}
         void Details(Row row)
         {
-            var p=row.P;MessageBox.Show(w,p.Title+"\n"+p.Category+"    /    "+p.Count+" 个文件    /    "+Engine.Bytes(p.Size)+"\n导入于 "+p.Added+
-                "\n\n加载位置\n"+Locations(p)+(row.Problem==null?"":"\n\n"+row.Problem)+"\n\n"+Path.Combine(page==1?e.Archive:e.Library,p.Id),
+            var p=row.P;MessageBox.Show(w,p.Title+"\n"+p.Category+"    /    "+p.Count+" 个文件    /    "+Engine.Bytes(p.Size)+
+                (row.Manual?"\n手动安装，未接管。是否成功加载以游戏日志为准。":"\n登记于 "+p.Added)+
+                "\n\n加载位置\n"+Locations(p)+(row.Problem==null?"":"\n\n"+row.Problem)+"\n\n"+(row.Manual?e.Game:Path.Combine(page==1?e.Archive:e.Library,p.Id)),
                 "模组详情",MessageBoxButton.OK,MessageBoxImage.Information);
+        }
+        void Adopt(Row row)
+        {
+            e.Ready();
+            if(!Confirm("将「"+row.P.Title+"」交给工坊管理？\n\n"+Locations(row.P)+
+                "\n\n请确认以上项目属于这个模组。接管只登记位置，保留原文件和启用状态。之后停用（含全部停用）会将列出的文件或整个文件夹移回库中，独立配置保持原位。","接管手动安装的模组"))return;
+            if(filter==4)filter=0;
+            Work("正在核对已安装模组",()=>e.Adopt(row),"已接管「"+row.P.Title+"」，文件仍在原位，可直接停用或重新启用。");
         }
         void Busy(bool yes,string caption="")
         {
@@ -398,7 +416,7 @@ namespace Harbor
             int enabled=rows.Count(r=>r.Active);
             T("ResetTitle").Text="还原模组状态    ·    已启用 "+enabled+" 个";
             B("Reset").IsEnabled=(enabled>0 || rows.Any(r=>r.Blocked)) && !e.Interrupted && !e.TunerInterrupted;
-            T("Other").Text=outside.Count==0?"未发现其他手动安装的模组。":"未接管的项目仍可被加载\n"+String.Join("\n",outside);
+            T("Other").Text=outside.Count==0?"未发现其他手动安装的模组。":"未接管的项目仍可能加载，可到「模组库 → 手动安装」接管\n"+String.Join("\n",outside.Select(r=>Locations(r.P)));
             var prev=PlayerId();
             points=e.Points();
             var names=e.Profiles().Union(points.Select(p=>p.File),Fs.CI).ToList();
@@ -447,13 +465,6 @@ namespace Harbor
             }
             return false;
         }
-        bool LocalServer()
-        {
-            foreach(var p in Process.GetProcessesByName("Server"))using(p){
-                try{if(Fs.CI.Equals(p.MainModule.FileName,Path.Combine(e.Runtime,"Server.exe")))return true;}catch{}
-            }
-            return false;
-        }
         Process RunFile(string name)
         {
             var exe=Fs.Safe(e.Runtime,name);Fs.Guard(exe);
@@ -476,8 +487,8 @@ namespace Harbor
         void OpenLauncher()
         {
             e.Validate();e.CheckWorkshop();CheckLaunchPath();
-            Fs.Check(!e.Interrupted && LocalServer() && e.Running()=="Server","请先确认本目录的服务端正在运行，且没有其他游戏或启动器进程。");
-            using(var p=RunFile("Launcher.exe")){e.Log("打开 SPT 启动器");}
+            Fs.Check(!e.Interrupted && e.LocalServer() && e.Running()=="Server","请先确认本目录的服务端正在运行，且没有其他游戏或启动器进程。");
+            using(var p=RunFile(e.LauncherName)){e.Log("打开 SPT 启动器 "+e.LauncherName);}
         }
         async void Launch(int mode)
         {
@@ -489,8 +500,8 @@ namespace Harbor
                 e.Idle();
                 string log=ServerLog();Fs.Guard(log);
                 long before=File.Exists(log)?new FileInfo(log).Length:0;
-                using(var p=RunFile("Server.exe")){
-                    e.Log("启动 SPT 服务端");
+                using(var p=RunFile(e.ServerName)){
+                    e.Log("启动 SPT 服务端 "+e.ServerName);
                     if(mode==1)return;
                     starting=true;Status();
                     for(int i=0;i<120 && starting;i++){

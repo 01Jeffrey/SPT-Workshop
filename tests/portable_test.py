@@ -1,0 +1,205 @@
+﻿"""End-to-end backend test with no user game data or copied game files."""
+from pathlib import Path
+import json,tempfile,zipfile,subprocess,sys,os
+base=Path(__file__).resolve().parents[2]
+tag='SPT-Workshop-5.0.0-48982-Win64'
+archive='SPT-Workshop-v1.2.1-5.0.0-48982-Win64.zip'
+def dump(path,obj):
+    path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(json.dumps(obj,indent=2).encode())
+with tempfile.TemporaryDirectory(dir=base/'checks',prefix='工坊 首次运行 ')as temp:
+    parent=Path(temp)
+    print('Fixture volume',parent.drive)
+    with zipfile.ZipFile(base/archive)as z:z.extractall(temp)
+    tool=parent/tag;game=parent/'首发 游戏';rt=game/'SPT_Runtime'
+    dump(tool/'game.json',dict(build='5.0.0-48982',game=str(game)))
+    cfg=rt/'SPT_Data/configs';db=rt/'SPT_Data/database'
+    dump(cfg/'core.json',{'compatibleTarkovVersion':'1.3.5.1.48982'})
+    for item in 'inraid insurance lostondeath location pmc bot health scavcase repair weather hideout quest trader ragfair inventory btrdelivery'.split():
+        dump(cfg/(item+'.json'),{})
+    dump(cfg/'trader.json',{'updateTime':[]})
+    dump(cfg/'insurance.json',{'returnChancePercent':{}})
+    dump(cfg/'quest.json',{'repeatableQuests':[]})
+    dump(cfg/'weather.json',{'acceleration':7,'weather':{'weatherPresetWeight':{'default':{'SUNNY':50}}}})
+    dump(db/'globals.json',{'config':{'exp':{'level':{'exp_table':[{'exp':0},{'exp':1000},{'exp':3000}]}},'SavagePlayCooldown':1500}})
+    def call(cmd,**other):
+        p=subprocess.run([str(tool/'Tuner/runtime/python.exe'),'-I','-B','-X','utf8',str(tool/'Tuner/src/studio.py')],cwd=parent,
+          input=json.dumps({'cmd':cmd,**other}).encode(),capture_output=True,timeout=30)
+        assert p.returncode==0,p.stderr
+        res=json.loads(p.stdout)
+        if res.get('error'):raise ValueError(res['error'])
+        return res
+    def disk():return {str(p):p.read_bytes() for p in rt.rglob('*.json')}
+    def verify_apps():
+        for name in ['SPT-ModManager.exe','应急停用.exe']:
+            p=subprocess.run([str(tool/name),'--check'],cwd=parent,timeout=25)
+            if p.returncode:
+                for f in tool.rglob('error.txt'):print(f.read_text(encoding='utf-8'))
+                raise AssertionError(name+' failed')
+    def stub(path,version):
+        source=parent/'fake-version.cs'
+        source.write_text('[assembly:System.Reflection.AssemblyFileVersion("'+version+'")] class Empty {static void Main(){}}',encoding='utf8')
+        compiler=Path(os.environ['SystemRoot'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+        subprocess.run([str(compiler),'/nologo','/target:winexe','/out:'+str(path),str(source)],check=True,cwd=parent)
+    stub(game/'EscapeFromTarkov.exe','1.3.5.48982');stub(rt/'Server.exe','5.0.0.0');stub(rt/'Launcher.exe','5.0.0.0')
+    plugin=game/'BepInEx/plugins/sptushonka/SPTushonka.Core.dll'
+    plugin.parent.mkdir(parents=True);plugin.write_bytes(b'fixture')
+    def identity(path):
+        stat=path.stat();return f'{stat.st_dev & 0xffffffff:08X}{stat.st_ino & 0xffffffffffffffff:016X}'
+    pin=identity(game)+identity(rt)
+    dump(tool/'installation.id',pin);dump(tool/'game.json',dict(build='5.0.0-48982',game=str(game),identity=pin))
+    dump(tool/'game.json',dict(build='5.0.0-48982',game=str(parent/'missing-game'),identity=pin))
+    assert subprocess.run([str(tool/'SPT-ModManager.exe'),'--check'],cwd=parent,timeout=12).returncode!=0
+    dump(tool/'game.json',dict(build='5.0.0-48982',game=str(game),identity=pin))
+    print('PASS invalid game binding refused')
+    before=disk();verify_apps()
+    assert not (rt/'user').exists() and before==disk()
+    print('PASS production executables load an empty installation without writing to game')
+    state=call('load')
+    assert not state['who'] and state['fields']
+    print('PASS clean install with no profiles in Unicode path')
+    request={'fp':state['fp'],'values':{'weather/acceleration':'4','globals/config.SavagePlayCooldown':'120'}}
+    result=call('preview',**request)
+    assert len(result['changes'])==2 and before==disk()
+    try:call('apply',digest='incorrect',**request)
+    except ValueError:pass
+    else:raise AssertionError('accepted stale preview')
+    assert before==disk()
+    print('PASS preview read only and rejected unconfirmed changes')
+    call('apply',digest=result['digest'],**request)
+    assert json.loads((cfg/'weather.json').read_bytes())['acceleration']==4
+    assert json.loads((db/'globals.json').read_bytes())['config']['SavagePlayCooldown']==120
+    assert len(call('load')['history'])==1
+    call('undo',side='rules',whole=True)
+    assert disk()==before
+    print('PASS confirmed multi-file edit and full byte-for-byte restore')
+    name='a'*24+'.json';profile=rt/'user/profiles'/name
+    stash='b'*24;stashTpl='c'*24;tid='5449016a4bdc2d6f028b456f'
+    health={'BodyParts':{n:{'Health':{'Current':10,'Maximum':35}}for n in 'Head Chest Stomach LeftArm RightArm LeftLeg RightLeg'.split()},'Energy':{'Current':30,'Maximum':100},'Hydration':{'Current':50,'Maximum':100}}
+    dump(profile,{'characters':{'pmc':{'Info':{'Nickname':'Demo','Level':1,'Experience':0,'SavageLockTime':0},'Health':health,
+        'Skills':{'Common':[{'Id':'Endurance','Progress':0}]},'Inventory':{'stash':stash,'items':[{'_id':stash,'_tpl':stashTpl}]},'TradersInfo':{}}}})
+    dump(db/'templates/items.json',{stashTpl:{'_props':{'Grids':[{'_name':'hideout','_props':{'cellsH':10,'cellsV':10}}]}},'money':{'_name':'Money'},tid:{'_type':'Item','_parent':'money','_props':{'Width':1,'Height':1,'StackMaxSize':1000000}}})
+    dump(db/'locales/global/ch.json',{tid+' Name':'卢布'})
+    dump(db/'templates/handbook.json',{'Items':[{'Id':tid}]})
+    before=disk()
+    import shutil
+    helper=tool/'TestHost.exe'
+    assert not (tool/'SPT-Tuner.exe').exists()
+    shutil.copyfile(base/'checks'/'IntegratedTests.exe',helper)
+    proc=subprocess.run([str(helper)],cwd=parent,capture_output=True,timeout=35)
+    print(proc.stdout.decode('utf8','replace').strip())
+    if proc.returncode:
+        print(proc.stderr.decode('utf8','replace'))
+        raise AssertionError('integrated writes failed')
+    assert disk()==before
+    helper.unlink()
+    state=call('load')
+    request={'who':name,'fp':state['fp'],'values':{'weather/acceleration':'2','p/characters.pmc.Info.Level':'3'},'cart':[{'id':tid,'qty':1800000,'fir':False}]}
+    view=call('preview',**request);assert view['character'] and view['stacks']==2
+    call('apply',digest=view['digest'],**request)
+    char=json.loads(profile.read_bytes())['characters']['pmc']
+    assert char['Info']['Experience']==4000 and len(char['Inventory']['items'])==3
+    call('undo',who=name,side=name,whole=False)
+    assert profile.read_bytes()==before[str(profile)] and before!=disk()
+    call('undo',side='rules',whole=False)
+    assert disk()==before
+    print('PASS mock profile level and item insert, independent undo, original bytes restored')
+    second='b'*24+'.json';secondfile=profile.with_name(second)
+    data=json.loads(profile.read_bytes());data['characters']['pmc']['Info']['Nickname']='第二位 玩家'
+    dump(secondfile,data);(profile.parent/('c'*24+'.json')).write_text('broken')
+    state=call('load',who=second)
+    assert len(state['users'])==2 and state['who']==second and state.get('warning')
+    request={'who':second,'fp':state['fp'],'values':{'p/characters.pmc.Info.Level':'2'}}
+    view=call('preview',**request)
+    orig=profile.read_bytes();saved=secondfile.read_bytes()
+    call('apply',digest=view['digest'],**request)
+    assert profile.read_bytes()==orig and secondfile.read_bytes()!=saved
+    call('undo',side=second,whole=False,who=second)
+    assert profile.read_bytes()==orig and secondfile.read_bytes()==saved
+    print('PASS two players, one unreadable profile, selected-player edit and independent recovery')
+    data['characters']['pmc']['Inventory']['items'].append({'_id':'1'*24,'parentId':stash,'_tpl':tid,'location':{'x':0,'y':9,'r':0},'slotId':'hideout'})
+    dump(secondfile,data)
+    state=call('load',who=second);original=disk()
+    try:call('preview',who=second,fp=state['fp'],cart=[dict(id=tid,qty=1)])
+    except ValueError as exc:assert '空格' in str(exc)
+    else:raise AssertionError('added items into full bottom rows')
+    assert disk()==original
+    print('PASS no available full rows, item grant refused without writes')
+    system='59e7125688a45068a6249071'
+    mail=dict(items=[dict(id=tid,qty=1200000)],text='离线补给 01',hours=72)
+    request=dict(who=second,fp=state['fp'],mail=mail)
+    view=call('preview',**request)
+    assert view['mailed']==2 and view['stacks']==0 and disk()==original
+    try:call('apply',digest=view['digest'],**dict(request,mail=dict(mail,text='变更')))
+    except ValueError:pass
+    else:raise AssertionError('mail body changed without preview')
+    assert disk()==original
+    call('apply',digest=view['digest'],**request)
+    delivered=json.loads(secondfile.read_bytes())
+    thread=delivered['dialogues'][system]
+    assert thread['messages'][0]['text']==mail['text'] and thread['messages'][0]['maxStorageTime']==259200
+    assert delivered['characters']==data['characters'] and profile.read_bytes()==orig
+    checkpoint=disk()
+    state=call('load',who=second)
+    request=dict(who=second,fp=state['fp'],mail=dict(mail,text='补给 02'),remove=['1'*24])
+    view=call('preview',**request)
+    assert view['removed']==1 and view['mailed']==2
+    call('apply',digest=view['digest'],**request)
+    updated=json.loads(secondfile.read_bytes())
+    assert len(updated['characters']['pmc']['Inventory']['items'])==1
+    assert updated['dialogues'][system]['messages'][:-1]==thread['messages']
+    assert updated['dialogues'][system]['new']==updated['dialogues'][system]['attachmentsNew']==2
+    call('undo',who=second,side=second,whole=False)
+    assert disk()==checkpoint
+    call('undo',who=second,side=second,whole=False)
+    assert disk()==original
+    print('PASS mail in full stash, edited preview rejected, appended parcel with deletion and exact two-step restore')
+    nested=json.loads(secondfile.read_bytes())
+    inventory=nested['characters']['pmc']['Inventory']
+    child='2'*24
+    inventory['items'].append(dict(_id=child,_tpl=tid,parentId='1'*24,slotId='inner',location=dict(x=0,y=0,r=0)))
+    inventory['favoriteItems']=[child]
+    dump(secondfile,nested)
+    templates=json.loads((db/'templates/items.json').read_bytes())
+    templates[tid]['_props']['Grids']=[{'_name':'inner','_props':{'cellsH':2,'cellsV':2}}]
+    dump(db/'templates/items.json',templates)
+    state=call('load',who=second)
+    assert len(state['stock'])==2 and all(row['reason'] for row in state['stock'])
+    for which in ('1'*24,child):
+        try:call('preview',who=second,fp=state['fp'],remove=[which])
+        except ValueError:pass
+        else:raise AssertionError('referenced nested deletion allowed')
+    inventory['favoriteItems']=[]
+    dump(secondfile,nested)
+    state=call('load',who=second)
+    try:call('preview',who=second,fp=state['fp'],remove=['1'*24,child])
+    except ValueError:pass
+    else:raise AssertionError('duplicate nested deletion allowed')
+    for which,count in [('1'*24,2),(child,1)]:
+        request=dict(who=second,fp=state['fp'],remove=[which])
+        view=call('preview',**request)
+        assert view['removed']==count
+        call('apply',digest=view['digest'],**request)
+        assert len(json.loads(secondfile.read_bytes())['characters']['pmc']['Inventory']['items'])==3-count
+        call('undo',who=second,side=second,whole=False)
+        assert json.loads(secondfile.read_bytes())==nested
+    dump(secondfile,data)
+    del templates[tid]['_props']['Grids']
+    dump(db/'templates/items.json',templates)
+    assert disk()==original
+    print('PASS nested content removal, container deletion, protected references and overlaps')
+    (db/'locales/global/ch.json').rename(db/'locales/global/en.json')
+    assert len(call('load',who=second)['catalog'])==1
+    verify_apps()
+    print('PASS English localization fallback, multiple profiles and no free rows')
+    before=disk()
+    originalgame=game;game=parent/'新游戏目录 #2';game0=originalgame.rename(game)
+    rt=game/'SPT_Runtime'
+    assert subprocess.run([str(tool/'SPT-ModManager.exe'),'--check'],cwd=parent,timeout=10).returncode!=0
+    dump(tool/'game.json',dict(build='5.0.0-48982',game=str(game),identity=pin))
+    verify_apps()
+    assert all((game/Path(k).relative_to(originalgame)).read_bytes()==v for k,v in before.items())
+    print('PASS installed app suite accepts same-install relocation, no file changes')
+    stub(game/'EscapeFromTarkov.exe','1.3.5.48983')
+    for exe in ('SPT-ModManager.exe','应急停用.exe'):
+        assert subprocess.run([str(tool/exe),'--check'],cwd=parent,timeout=12).returncode!=0
+    print('PASS all production tools reject wrong game build')

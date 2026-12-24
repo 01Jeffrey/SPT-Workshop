@@ -1,0 +1,856 @@
+﻿"""SPT 5.0.0 / 48982. Offline settings and character editor."""
+import bisect, hashlib, itertools, json, math, os, re, secrets, sys, time, uuid
+from pathlib import Path
+from collections import defaultdict
+HOME = Path(__file__).resolve().parent.parent
+ROOT = None
+DB = 'SPT_Data/database/'
+CFG = 'SPT_Data/configs/'
+PRO = 'user/profiles/'
+G = DB+'globals.json'
+MAPS = dict(bigmap='海关', woods='森林', factory4_day='工厂 · 日间', factory4_night='工厂 · 夜间',
+    interchange='立交桥', shoreline='海岸线', rezervbase='储备站', lighthouse='灯塔', tarkovstreets='塔科夫街区',
+    sandbox='中心区', sandbox_high='中心区 · 高等级', laboratory='实验室', labyrinth='迷宫', terminal='航站楼',
+    factory_event='工厂 · 活动',laboratory_event='实验室 · 活动',laboratory_dark='实验室 · 暗夜',sandbox_start='中心区 · 新手')
+CONFIGS = 'inraid insurance lostondeath location pmc bot health scavcase repair weather hideout quest trader ragfair inventory btrdelivery'.split()
+def mp(m):return DB+'locations/'+m+'/base.json'
+ALLOW = {CFG+n+'.json' for n in CONFIGS}|{mp(m)for m in MAPS}|{G}
+def profile(name):return bool(re.fullmatch('[0-9a-fA-F]{24}[.]json',name))
+def req(ok,msg):
+    if not ok:raise ValueError(msg)
+def guard(p):
+    for q in (p,*p.parents):
+        try:st=q.lstat()
+        except FileNotFoundError:continue
+        req(not (getattr(st,'st_file_attributes',0)&1024) and not q.is_symlink(),f'拒绝链接或联接路径 {q.name}')
+def read(p):
+    guard(p)
+    return p.read_bytes()
+def enc(obj):return json.dumps(obj,ensure_ascii=False,allow_nan=False,separators=(',',':'))
+def sha(b):return hashlib.sha256(b).hexdigest()
+def stamp():return time.strftime('%Y-%m-%d %H:%M:%S')
+def js(raw):return json.loads(raw.decode('utf-8-sig'))
+def put(p,raw,expected=None):
+    guard(p)
+    tmp=p.with_name('.spt-tuner-'+uuid.uuid4().hex+'.tmp')
+    try:
+        with tmp.open('xb') as f:
+            f.write(raw); f.flush();os.fsync(f.fileno())
+        if expected is not None:req(sha(read(p))==expected,'写入前检测到外部改动，已停止。请重新读盘。')
+        os.replace(tmp,p)
+    finally:tmp.unlink(missing_ok=True)
+def store(p,o):put(p,enc(o).encode())
+def movepath(rt,name):
+    req(name in ALLOW or (name.startswith(PRO) and profile(name[len(PRO):])),'非授权配置路径')
+    p=rt/name;guard(p)
+    req(p.is_file() and p.stat().st_nlink==1,'文件缺失或存在硬链接，已停止。'+name)
+    return p
+def get(o,path):
+    for part in path:o=o[part]
+    return o
+def display(x):
+    if type(x)==bool:return '开启' if x else '关闭'
+    return str(x)
+def num(x,lo,hi,integer=True):
+    try:v=float(x)
+    except (ValueError,TypeError):raise ValueError('需要输入数字。')
+    req(math.isfinite(v) and lo<=v<=hi,f'请输入 {lo} 到 {hi} 之间的数值。')
+    req(not integer or v.is_integer(),'该项需要整数。')
+    return int(v) if v.is_integer() else round(v,6)
+# Walk only the modified branches. All other UTF-8 bytes, whitespace and JSON literals stay intact.
+def make_patch(raw,edits):
+    src=raw.decode('utf-8'); off=int(src.startswith('\ufeff'))
+    dec=json.JSONDecoder()
+    ws=re.compile(r'\s*').match
+    changes=[]
+    def visit(pos,ops):
+        subs=defaultdict(dict)
+        for path,new in ops.items():
+            if not path:
+                req(len(ops)==1,'字段重复')
+                if isinstance(new,DropRows):
+                    # Record contiguous removed ranges only, including the appropriate comma.
+                    req(src[pos]=='[','待删除目标不是列表。')
+                    spans=[];j=ws(src,pos+1).end()
+                    while src[j]!=']':
+                        stop=dec.raw_decode(src,j)[1];spans.append((j,stop));j=ws(src,stop).end()
+                        if src[j]==',':j=ws(src,j+1).end()
+                    req(new and min(new)>=0 and max(new)<len(spans) and len(new)<len(spans),'待删除行无效。')
+                    i=0
+                    while i<len(spans):
+                        if i not in new:i+=1;continue
+                        start=i
+                        while i in new:i+=1
+                        a,b=(spans[start][0],spans[i][0]) if i<len(spans) else (spans[start-1][1],spans[-1][1])
+                        changes.append([a,src[a:b],''])
+                    return j+1
+                end=dec.raw_decode(src,pos)[1]
+                changes.append([pos,src[pos:end],enc(new)])
+                return end
+            subs[path[0]][path[1:]]=new
+        obj=src[pos]=='{'
+        req(obj or src[pos]=='[','JSON 结构不匹配。')
+        close='}' if obj else ']'
+        j=ws(src,pos+1).end();idx=0
+        while src[j]!=close:
+            if obj:
+                key,j=dec.raw_decode(src,j);j=ws(src,j).end()
+                req(src[j]==':','键名异常');j=ws(src,j+1).end()
+            else:key=idx
+            if key in subs:j=visit(j,subs.pop(key))
+            else:j=dec.raw_decode(src,j)[1]
+            j=ws(src,j).end();idx+=1
+            if src[j]==',':j=ws(src,j+1).end()
+        if subs:
+            extra=[]
+            for k,values in subs.items():
+                req(len(values)==1 and () in values and ((obj and isinstance(k,str)) or (not obj and k==idx+len(extra))),'字段路径缺失。')
+                extra.append((enc(k)+':' if obj else '')+enc(values[()]))
+            changes.append([j,'',(',' if idx else '')+','.join(extra)])
+        return j+1
+    visit(ws(src,off).end(),edits)
+    delta=0
+    for rec in changes:
+        rec.append(rec[0]+delta);delta+=len(rec[2])-len(rec[1])
+    return changes
+def transform(data,patch,reverse=False):
+    text=data.decode('utf-8');start=0;result=[]
+    for a,b,c,d in patch:
+        if reverse:a,b,c=d,c,b
+        req(start<=a and text[a:a+len(b)]==b,'原值已改变，拒绝覆盖。')
+        result.extend((text[start:a],c));start=a+len(b)
+    result.append(text[start:])
+    out=''.join(result).encode()
+    js(out)
+    return out
+
+class History:
+    def __init__(self,rt,home,idle):
+        self.rt=rt;self.home=home;self.idle=idle
+        self.tx=home/'history';self.state=home/'state.json';self.pending=home/'pending.json'
+        for x in (home,self.tx,self.state,self.pending):guard(x)
+    def index(self):return js(read(self.state)) if self.state.exists() else {}
+    def load(self,ident):
+        req(re.fullmatch('[a-f0-9]{32}',ident),'记录编号无效')
+        return js(read(self.tx/(ident+'.json')))
+    def report(self,who):
+        out=[];self.damaged=0
+        for side,stack in self.index().items():
+            if side not in ('rules',who):continue
+            for ident in reversed(stack):
+                try:
+                    entry=self.load(ident)
+                    files=[f for f in entry['files'] if self.side(f)==side]
+                    req(files and entry['id']==ident and isinstance(entry['when'],str),'记录不完整')
+                    out.append(dict(side='服务端' if side=='rules' else '角色',when=entry['when'],files=len(files),
+                        info='、'.join(entry['titles'].get(side,[])[:6]),count=len(entry['titles'].get(side,[]))))
+                except (ValueError,TypeError,KeyError,OSError,AttributeError):
+                    self.damaged+=1
+        return sorted(out,key=lambda x:x['when'],reverse=True)
+    def side(self,name):return name[len(PRO):] if name.startswith(PRO) else 'rules'
+    def plan(self,index,files,add=None):
+        self.idle()
+        req(not self.pending.exists(),'上次操作尚未完成，请先恢复。')
+        before=self.index()
+        req(bool(files) and index!=before,'没有需要修改的文件。')
+        for name,plan in files.items():
+            raw=read(movepath(self.rt,name))
+            req(sha(raw)==plan['a'],'文件已在外部改变，请重新读取。'+name)
+            self.convert(raw,plan,False)
+        self.tx.mkdir(exist_ok=True)
+        if add:store(self.tx/(add['id']+'.json'),add)
+        job={'index':before,'next':index,'files':files}
+        store(self.pending,job)
+        try:
+            for name,plan in files.items():
+                self.idle()
+                path=movepath(self.rt,name)
+                out=self.convert(read(path),plan,False)
+                put(path,out,plan['a'])
+                req(sha(read(path))==plan['b'],'写入后校验失败。')
+            for name,plan in files.items():
+                req(sha(read(movepath(self.rt,name)))==plan['b'],'提交前文件已在外部变化。')
+            req(self.index()==before,'历史索引已变化。')
+            store(self.state,index)
+        except Exception as ex:
+            try:self.recover()
+            except Exception as e:raise ValueError('操作尚未完成，请到还原页恢复。'+str(e)) from ex
+            raise ValueError('操作已回退。'+str(ex)) from ex
+        self.pending.unlink()
+    def convert(self,raw,plan,back):
+        a,b=('b','a') if back else ('a','b')
+        req(sha(raw)==plan[a],'文件与还原记录不一致，拒绝覆盖。')
+        for patch in (reversed(plan['steps']) if back else plan['steps']):
+            raw=transform(raw,patch,plan['undo']!=back)
+        req(sha(raw)==plan[b],'还原校验失败。')
+        return raw
+    def recover(self):
+        self.idle();pending=js(read(self.pending))
+        if self.index()==pending['next']:
+            for name,plan in pending['files'].items():
+                req(sha(read(movepath(self.rt,name)))==plan['b'],'已提交文件发生改变，请检查。')
+        else:
+            req(self.index()==pending['index'],'还原记录异常。')
+            restores=[]
+            for name,plan in reversed(list(pending['files'].items())):
+                path=movepath(self.rt,name);raw=read(path)
+                if sha(raw)==plan['a']:continue
+                req(sha(raw)==plan['b'],'文件已被其他程序改动，暂停回退。请先核对 '+name)
+                restores.append((name,self.convert(raw,plan,True),plan))
+            for name,data,plan in restores:
+                self.idle()
+                path=movepath(self.rt,name)
+                put(path,data,plan['b'])
+                req(sha(read(path))==plan['a'],'回退后校验失败。'+name)
+        self.pending.unlink()
+    def commit(self,plans,titles):
+        index=self.index();ident=uuid.uuid4().hex
+        for side in {self.side(f) for f in plans}:index.setdefault(side,[]).append(ident)
+        self.plan(index,plans,dict(id=ident,files=plans,when=stamp(),titles=titles))
+    def undo(self,side,whole=False):
+        index=self.index();stack=index.get(side,[])
+        req(stack,'该分区没有可撤销的记录。')
+        plans={}
+        for _ in range(len(stack) if whole else 1):
+            ident=stack.pop()
+            try:
+                old=self.load(ident)
+                req(old['id']==ident and any(self.side(k)==side for k in old['files']),'批次与目标不匹配')
+            except (ValueError,OSError,TypeError,KeyError):
+                raise ValueError('此批次的还原文件缺失或异常，未写入。请检查 Tuner/history/'+ident+'.json。')
+            for name,rec in old['files'].items():
+                if self.side(name)!=side:continue
+                plan=plans.setdefault(name,dict(a=rec['b'],b=rec['b'],steps=[],undo=True))
+                req(plan['b']==rec['b'],'记录间检测到外部改动，请逐次撤销。')
+                plan['b']=rec['a'];plan['steps'].extend(reversed(rec['steps']))
+        for name,plan in plans.items():
+            req(sha(read(movepath(self.rt,name)))==plan['a'],
+                '该文件在应用后有新改动，已保护当前进度。'+('请使用模组管理器的存档备份选择还原点。' if side!='rules' else name))
+        self.plan(index,plans)
+
+
+BOSS=dict(bossBully='Reshala',bossKilla='Killa',bossTagilla='Tagilla',bossKnight='骑士三人组',bossKojaniy='Shturman',
+          bossGluhar='Glukhar',bossSanitar='Sanitar',bossPartisan='Partisan',bossKolontay='Kollontay',bossBoar='Kaban',
+          bossBoarSniper='Kaban 狙击手',sectantPriest='邪教祭司',bossZryachiy='Zryachiy',bossWedge='Köller')
+SK=dict(zip('Endurance Strength Vitality Health StressResistance Metabolism Immunity Perception Intellect Attention Charisma Pistol Revolver SMG Assault Shotgun Sniper LMG HMG Launcher AttachedLauncher Throwing Melee DMR AimDrills TroubleShooting Surgery CovertMovement Search MagDrills LightVests HeavyVests WeaponTreatment Crafting HideoutManagement'.split(),
+    '耐力 力量 活力 健康 压力抵抗 新陈代谢 免疫力 感知 智力 专注 魅力 手枪 左轮手枪 冲锋枪 突击步枪 霰弹枪 栓动步枪 轻机枪 重机枪 发射器 下挂榴弹 投掷 近战 精确射手步枪 瞄准训练 故障排除 外科手术 潜行 搜索 弹匣训练 轻甲 重甲 武器保养 制作 藏身处管理'.split()))
+BODY=dict(Head='头部',Chest='胸部',Stomach='腹部',LeftArm='左臂',RightArm='右臂',LeftLeg='左腿',RightLeg='右腿')
+TYPES=dict(Money='货币',KeyMechanical='钥匙',Keycard='门卡',Ammo='弹药',MedKit='急救包',Medical='医疗',MedicalSupplies='医疗物资',Drugs='药物',
+    Stimulator='针剂',Drink='饮品',Food='食物',Electronics='电子产品',Battery='电池',BuildingMaterial='建材',HouseholdGoods='日用品',Jewelry='贵重品',
+    Lubricant='润滑剂',Tool='工具',Info='情报',Other='杂物',BarterItem='交易物资',HeadSet='耳机',Hat='帽子',Mask='面罩',SimpleContainer='储物箱',
+    MobContainer='便携容器',Flashlight='手电筒',Scope='瞄准镜',Magazine='弹匣',Silencer='消音器',ThrowWeap='投掷物')
+CURRENCY={'5449016a4bdc2d6f028b456f','5696686a4bdc2da3298b456a','569668774bdc2da2298b4568'}
+TYPES.update(AmmoBox='盒装弹药',Armor='防弹衣',PlateCarrier='防弹胸挂',Helmet='头盔',Plates='插板',ChestRig='胸挂',Backpack='背包',
+    AssaultCarbine='卡宾枪',AssaultRifle='突击步枪',Pistol='手枪',Smg='冲锋枪',Shotgun='霰弹枪',MarksmanRifle='精确射手步枪',
+    SniperRifle='狙击步枪',SAW='机枪',LMG='机枪',RevolverPistol='左轮手枪',RevolverShotgun='霰弹枪',RocketLauncher='发射器',
+    GrenadeLauncher='信号弹与发射器',Launcher='下挂发射器',RevolverLauncher='发射器',Rocket='弹药',RepairKits='维修套件',Fuel='燃料',
+    ArmBand='臂章',Visors='眼镜',HelmetArmor='头盔配件',HelmetCover='头盔配件',HelmetHeadSet='头盔配件',BallisticMask='防弹面罩',
+    FaceShields='面罩',GasMask='防毒面具',AuxiliaryMod='辅助配件',Barrel='枪管',Bipod='脚架',Charge='拉机柄',FlashHider='消焰器',
+    Foregrip='前握把',Gasblock='导气箍',Handguard='护木',IronSight='机械瞄具',Mount='基座',MuzzleCombo='枪口装置',PistolGrip='握把',
+    Receiver='机匣',Stock='枪托',Collimator='反射瞄具',CompactCollimator='反射瞄具',AssaultScope='瞄准镜',OpticScope='瞄准镜',SpecialScope='瞄准镜',
+    NightVision='夜视仪',ThermalVision='热成像',TacticalCombo='战术设备',CylinderMagazine='弹匣',OneHandedLongMelee='近战武器',
+    OneHandedShortMelee='近战武器',TwoHandedMelee='近战武器',Tarko='收藏玩偶',PromoContainer='活动补给箱',EventContainer='活动物资',
+    RewardContainer='奖励箱',ArenaContainer='竞技场物资',SpecItem='特殊物品',Map='地图',Notes='笔记',Flyer='传单',Tapes='磁带',
+    Compass='指南针',VolumetricThrowWeapon='投掷物',Multitools='工具',PortableRangeFinder='测距仪',SecretExit='秘密撤离',
+    BattlePassDocument='通行证',RadioTransmitter='无线电',CultistAmulet='护身符',MarkOfUnknown='特殊物品',PlantingKits='工具',Recorder='记录仪',
+    SpringDrivenCylinder='弹匣')
+SYSTEM='59e7125688a45068a6249071'
+BAG=('characters','pmc','Inventory','items')
+class DropRows(set):pass
+def fresh(ids):
+    while True:
+        uid=secrets.token_hex(12)
+        if uid not in ids:ids.add(uid);return uid
+def icon_info(book):
+    icons={}
+    for cat in book.get('Categories',[]):
+        match=re.fullmatch('/files/handbook/([0-9a-f]{24}[.]png)',cat.get('Icon')or '')
+        if match:icons[cat['Id']]=match[1]
+    return {x['Id']:icons.get(x.get('ParentId'), '')for x in book['Items']}
+class Studio:
+    def __init__(self,rt,who=''):
+        self.rt=rt
+        self.fields={};self.links={};self.raw={};self.docs={};self.pairs=[];self.titles=defaultdict(list)
+        self.presets=defaultdict(dict)
+        self.users={};self.choices=[];self.stash='';self.notices=[];self.catalog_hash=''
+        self.load_users()
+        if who:req(who in self.users,'角色不可用，请重读。')
+        self.who=who or next(iter(self.users),'')
+        self.profile=PRO+self.who if self.who else ''
+        self.globals=self.doc(G)['config']
+        self.levels=list(itertools.accumulate(x['exp']for x in self.globals['exp']['level']['exp_table']))
+        self.traders={x['traderId']:x['_name'].capitalize() for x in self.doc(CFG+'trader.json')['updateTime']}
+        self.rules()
+        self.items={};self.stacks={};self.stockRows=[];self.removable={}
+        if self.who:
+            self.pmc=self.doc(self.profile)['characters']['pmc']
+            try:
+                self.player()
+                self.inventory()
+            except (KeyError,IndexError,TypeError,AttributeError,ValueError,OSError) as exc:
+                self.fields={key:v for key,v in self.fields.items() if not key.startswith('p/')}
+                self.presets.pop('恢复状态',None)
+                self.stacks={};self.catalog=[];self.goods={};self.stockRows=[];self.removable={}
+                self.notices.append('此角色结构异常，已关闭角色编辑。可切换角色或在模组管理器还原存档。'+str(exc)[:84])
+        self.fp=sha(enc([self.catalog_hash,{k:sha(v)for k,v in sorted(self.raw.items())}]).encode())
+    def load_users(self):
+        guard(self.rt/PRO)
+        for file in sorted((self.rt/PRO).glob('*.json')):
+            if not profile(file.name):continue
+            try:
+                person=js(read(file))['characters']['pmc'];info=person['Info']
+                req(isinstance(person['Inventory']['items'],list) and 'Health' in person and 'Skills' in person,'角色尚未初始化')
+                self.users[file.name]=str(info['Nickname'])+'   ·   Lv.'+str(info['Level'])+'   ·   '+file.stem[-6:]
+            except Exception:
+                self.notices.append('已跳过无法读取或尚未初始化的角色 '+file.stem[-6:]+'。')
+    def doc(self,f):
+        if f not in self.docs:
+            self.raw[f]=read(movepath(self.rt,f));self.docs[f]=js(self.raw[f])
+        return self.docs[f]
+    def add(self,page,group,title,f,parts,lo=0,hi=100,typ='int',note='',options=None,virtual=None,tag=''):
+        if isinstance(parts,str):parts=tuple(int(k) if k.isdigit() else k for k in parts.split('.'))
+        if f=='g':f=G;parts=('config',)+parts
+        elif f=='p':f=self.profile;parts=('characters','pmc')+parts
+        elif '/' not in f:f=CFG+f+'.json'
+        try:val=get(self.doc(f),parts) if virtual is None else virtual
+        except (KeyError,IndexError,TypeError):return None
+        if isinstance(val,bool):typ='bool'
+        if typ=='enum' and str(val) not in options:options=[str(val),*options]
+        if not isinstance(val,(str,bool,int,float)):return None
+        if not isinstance(val,bool) and typ not in ('enum','bool') and (not isinstance(val,(int,float)) or val<lo or val>hi):return None
+        key=('p' if f==self.profile else f.split('/')[-2] if 'locations/' in f else Path(f).stem)+'/'+'.'.join(map(str,parts))
+        req(key not in self.fields,'字段重复 '+key)
+        self.links[key]=(f,parts)
+        self.fields[key]=dict(id=key,page=page,group=group,title=title,kind=typ,min=lo,max=hi,value=display(val),
+            note=note,options=options or [],tag=tag,source=f.split('/')[-1]+'  ·  '+'.'.join(map(str,parts)))
+        return key
+    def quick(self,name,key,value):
+        if key:self.presets[name][key]=display(value)
+    def rules(self):
+        a=self.add;q=self.quick
+        def many(page,group,f,spec):
+            for row in spec.split('|'):
+                bits=row.split()
+                args=bits[2:];lo=float(args[0]) if args else 0;hi=float(args[1]) if len(args)>1 else 100
+                typ='float' if 'f' in args else 'int'
+                yield a(page,group,bits[1],f,bits[0],lo,hi,typ)
+        def block(*args):return list(many(*args))
+        raid='战局规则';ai='AI 与首领';dl='死亡与保险';eco='交易与市场';work='藏身处任务';body='体能与成长';cl='时间与天气';loot='地图与物资'
+        for k,v in {'bossEnabled':'启用首领','scavWars':'Scav 内战','taggedAndCursed':'全场追杀玩家','randomWeather':'随机天气','randomTime':'随机时间'}.items():
+            key=a(raid,'开局选项',v,'inraid','raidMenuSettings.'+k)
+            if k=='bossEnabled':q('首领挑战',key,True);q('新手练习',key,False)
+        for k,vals in [('aiDifficulty',['AsOnline','Easy','Normal','Hard','Impossible','Random']),('aiAmount',['AsOnline','None','Low','Medium','High','Horde'])]:
+            key=a(raid,'开局选项','AI 难度' if k=='aiDifficulty' else 'AI 数量','inraid','raidMenuSettings.'+k,typ='enum',options=vals,note='AsOnline 沿用默认设置')
+            q('新手练习',key,'Easy' if k=='aiDifficulty' else 'Low')
+        for key in block(raid,'带出与任务标记','inraid','keepFiRSecureContainerOnDeath 死亡后安全箱保留搜刮标记|alwaysKeepFoundInRaidOnRaidEnd 结算保留战局内发现标记'):
+            q('轻松搜刮',key,True)
+        block(raid,'撤离声望','inraid','carExtractBaseStandingGain 载具撤离 0 5 f|coopExtractBaseStandingGain 合作撤离 0 5 f|scavExtractStandingGain Scav撤离 0 5 f')
+        ks=block(raid,'等待时间 · 秒','g','SavagePlayCooldown Scav冷却 0 86400|TimeBeforeDeploy 部署倒计时 1 120|TimeBeforeDeployLocal 本地部署倒计时 1 120')
+        for k,v in zip(ks,[60,3,3]):q('快速开局',k,v)
+        block(raid,'撤离判定','g','exp.match_end.survived_seconds_requirement 存活要求（秒） 0 7200|exp.match_end.survived_exp_requirement 经验要求 0 50000')
+        block(loot,'弹匣与容器','location','minFillLooseMagazinePercent 散落弹匣最低填充率%|minFillStaticMagazinePercent 容器弹匣最低填充率%|magazineLootHasAmmoChancePercent 散落弹匣有弹概率%|staticMagazineLootHasAmmoChancePercent 容器弹匣有弹概率%|allowDuplicateItemsInStaticContainers 容器允许重复物品')
+        block(ai,'全局数量','g','MaxBotsAliveOnMap 同时存活上限 1 150|MaxBotsAliveOnMapPvE PvE同时存活上限 1 150')
+        block(ai,'PMC 生成','pmc','isUsec USEC占比%|looseWeaponInBackpackChancePercent 背包额外武器概率%|weaponHasEnhancementChancePercent 武器强化概率%|forceHealingItemsIntoSecure 医疗物品放入安全箱|useDifficultyOverride 覆盖PMC难度')
+        a(ai,'PMC 生成','指定难度','pmc','difficulty',typ='enum',options=['AsOnline','Easy','Normal','Hard','Impossible'],note='需要同时开启「覆盖PMC难度」')
+        for k,t in zip(['easy','normal','hard','impossible'],['简单','普通','困难','极难']):
+            self.pairs.append([a(ai,'PMC 等级分布',t+label,'pmc',f'levelRangeByDifficulty.{k}.{x}',1,79) for x,label in [('min','下限'),('max','上限')]])
+        block(ai,'游荡三人组','bot','goonSpawnSystem.enabled 启用轮换系统|goonSpawnSystem.spawnChance 刷新概率%|goonSpawnSystem.rotationIntervalHours 轮换间隔（小时） 1 168')
+        for m,mn in MAPS.items():
+            if not (self.rt/mp(m)).is_file():continue
+            for name,title in [('looseLootMultiplier','散落战利品倍率'),('staticLootMultiplier','容器战利品倍率')]:
+                key=a(loot,mn,title,'location',name+'.'+m,0,12,'float',tag='物资倍率')
+                q('轻松搜刮',key,2)
+            f=mp(m)
+            for name,title in [('EscapeTimeLimit','战局时间'),('EscapeTimeLimitPVE','PvE 时间'),('EscapeTimeLimitCoop','合作时间')]:
+                key=a(loot,mn,title+'（分钟）',f,name,5,240,tag='战局分钟')
+                q('慢速探索',key,75)
+            for i,wave in enumerate(self.doc(f).get('BossLocationSpawn',[])):
+                role=wave.get('BossName','')
+                if role.startswith('boss') or role=='sectantPriest':
+                    key=a(ai,mn,BOSS.get(role,role)+' · 刷新率 %',f,('BossLocationSpawn',i,'BossChance'),0,100,'int',note='波次 '+str(i+1)+'  ·  '+str(wave.get('BossZone',''))[:45],tag='首领概率')
+                    if role in BOSS and role not in ('bossBoarSniper','bossZryachiy'):q('首领挑战',key,85)
+            for name,title in [('BotMax','AI 数量上限'),('BotMaxPvE','PvE 数量上限'),('MaxBotPerZone','区域数量上限')]:
+                a(ai,mn,title,f,name,0,150,tag='地图 AI 上限' if name!='MaxBotPerZone' else '')
+            for name,title in [('AccuracySpeed','瞄准速度'),('Scattering','弹道散布'),('GainSight','发现目标'),('VisibleDistance','可视距离')]:
+                a(ai,mn,title+'系数',f,'BotLocationModifier.'+name,0.05,10,'float')
+        for k,n in zip('Headwear Earpiece FaceCover ArmorVest Eyewear TacticalVest PocketItems Backpack Holster FirstPrimaryWeapon SecondPrimaryWeapon Scabbard ArmBand Compass SecuredContainer'.split(),
+            '头部装备 耳机 面罩 防弹衣 眼镜 弹挂 口袋物品 背包 手枪 主武器 副武器 近战武器 袖标 指南针 安全箱'.split()):
+            key=a(dl,'死亡时丢失 · 关闭即保留','丢失'+n,'lostondeath','equipment.'+k,tag='丢失开关')
+            q('保留装备',key,False)
+        for k,n in [('questItems','任务物品'),('specialSlotItems','特殊槽物品')]:
+            q('保留装备',a(dl,'死亡时丢失 · 关闭即保留','丢失'+n,'lostondeath',k,tag='丢失开关'),False)
+        for tid in self.doc(CFG+'insurance.json')['returnChancePercent']:
+            q('省心保险',a(dl,'保险返还概率',self.traders.get(tid,tid)+' %','insurance',('returnChancePercent',tid)),100)
+        ks=block(dl,'保险理赔','insurance','returnTimeOverrideSeconds 返还时间（秒，0默认） 0 604800|storageTimeOverrideSeconds 保管时间（秒，0默认） 0 2592000|simulateItemsBeingTaken 模拟装备被搜走|chanceNoAttachmentsTakenPercent 配件全部保留概率%|minAttachmentRoublePriceToBeTaken 可被拆走配件最低价 0 10000000')
+        for k,v in zip(ks,[120,604800,False,100]):q('省心保险',k,v)
+        block(dl,'伤后恢复','health','healthMultipliers.blacked 部位损毁系数 0 1 f|healthMultipliers.death 死亡生命系数 0 1 f|save.health 保存健康状态')
+        block(dl,'BTR 运输','btrdelivery','returnTimeOverrideSeconds 送达时间（秒，0默认） 0 604800')
+        ks=block(eco,'跳蚤市场','g','RagFair.enabled 开放市场|RagFair.minUserLevel 开放等级 1 79|RagFair.RagfairMinUserLevelByCategory 按类别限制等级|RagFair.isOnlyFoundInRaidAllowed 仅允许战局内发现物品|RagFair.offerDurationTimeInHour 挂单时长（小时） 1 720|RagFair.communityItemTax 物品税率%|RagFair.communityRequirementTax 需求税率%')
+        for k,v in zip(ks,[True,1,False,False]):q('自由交易',k,v)
+        block(eco,'成交与费用','ragfair','sell.fees 收取费用|sell.chance.base 基础成交率%|sell.chance.sellMultiplier 成交倍率 0.01 20 f|dynamic.purchasesAreFoundInRaid 市场购买带搜刮标记')
+        for key in block(eco,'商人库存','g','TradingUnlimitedItems 商人无限库存|TradingUnsetPersonalLimitItems 取消个人限购'):q('自由交易',key,True)
+        block(eco,'商人库存','trader','traderPriceMultiplier 商人价格倍率 0.01 25 f|purchasesAreFoundInRaid 商人购买带搜刮标记|updateTimeDefault 默认补货间隔（秒） 60 86400')
+        for i,t in enumerate(self.doc(CFG+'trader.json')['updateTime']):
+            self.pairs.append([a(eco,'商人补货间隔 · 秒',t['_name'].capitalize()+' '+title,'trader',('updateTime',i,'seconds',part),30,604800) for part,title in [('min','最短'),('max','最长')]])
+        block(eco,'修理','repair','priceMultiplier 维修费用倍率 0 100 f|applyRandomizeDurabilityLoss 随机耐久损失|armorKitSkillPointGainPerRepairPointMultiplier 护甲修理技能倍率 0 20 f')
+        ks=block(work,'建造与制作','hideout','overrideCraftTimeSeconds 制作秒数（-1默认） -1 604800|overrideBuildTimeSeconds 建造秒数（-1默认） -1 604800|craftingExpAmount 制作经验 0 1000 f|craftingExpForHoursOfCrafting 持续制作经验 0 1000 f')
+        for k in ks[:2]:q('极速建造',k,30)
+        block(work,'邪教圈','hideout','cultistCircle.maxRewardItemCount 奖励数量上限 1 30|cultistCircle.highValueThresholdRub 高价值阈值 1 99999999|cultistCircle.hideoutTaskRewardTimeSeconds 任务奖励秒数 1 604800')
+        block(work,'Scav 宝箱','scavcase','allowBossItemsAsRewards 允许首领物品|allowMultipleAmmoRewardsPerRarity 允许多组弹药|allowMultipleMoneyRewardsPerRarity 允许多组货币')
+        for i,t in enumerate(self.doc(CFG+'quest.json')['repeatableQuests']):
+            n={'Daily':'每日任务','Weekly':'每周任务','Daily_Savage':'Scav 日常'}.get(t['name'],t['name'])
+            for k,label,lo,hi in [('resetTime','刷新间隔（秒）',600,2592000),('numQuests','任务数量',1,15),('minPlayerLevel','最低等级',1,79)]:
+                a(work,n,label,'quest',('repeatableQuests',i,k),lo,hi)
+        ks=block(body,'技能与经验','g','SkillsSettings.SkillProgressRate 技能成长倍率 0 50 f|SkillsSettings.WeaponSkillProgressRate 武器成长倍率 0 50 f|exp.match_end.survivedMult 存活经验倍率 0 50 f|exp.match_end.killedMult 死亡经验倍率 0 50 f|exp.match_end.runnerMult 快速撤离倍率 0 50 f|exp.kill.pmcHeadShotMult PMC爆头倍率 0 50 f|exp.kill.botHeadShotMult AI爆头倍率 0 50 f|exp.match_end.survived_exp_reward 存活奖励经验 0 999999')
+        for k,v in zip(ks,[3,4,3,1.5]):q('加速成长',k,v)
+        ks=block(body,'耐力','g','Stamina.Capacity 体力上限 5 3000 f|Stamina.BaseRestorationRate 恢复速度 0.1 100 f|Stamina.SprintDrainRate 冲刺消耗 0 100 f|Stamina.HandsCapacity 手臂耐力 5 3000 f|Stamina.HandsRestoration 手臂恢复 0.1 100 f|Stamina.AimDrainRate 瞄准消耗 0 50 f|Stamina.JumpConsumption 跳跃消耗 0 100 f|Stamina.FallDamageMultiplier 摔落伤害倍率 0 50 f')
+        for k,v in zip(ks,[200,9,2,150,4]):q('慢速探索',k,v)
+        for k,n in [('Base','基础'),('Sprint','奔跑'),('Walk','行走'),('WalkSpeed','移速')]:
+            self.pairs.append([a(body,'负重区间',n+t,'g','Stamina.'+k+'OverweightLimits.'+dim,1,500,'float')for t,dim in [('起点','x'),('上限','y')]])
+        q('慢速探索',a(cl,'时间流速','游戏时间倍率','weather','acceleration',1,60),2)
+        block(cl,'天气变化','weather','weather.keepWeatherChance 延续天气概率%|weather.cloudChangeRate 云层变化率 0 10 f|weather.temperature.variation 温度浮动 0 35')
+        for season,name in [('default','常规天气权重'),('WINTER','冬季天气权重')]:
+            for weather,label in [('SUNNY','晴天'),('CLOUDY','阴天'),('RAINY','雨天')]:
+                q('晴日出击',a(cl,name,label,'weather','weather.weatherPresetWeight.'+season+'.'+weather,0,1000),100 if weather=='SUNNY' else 0)
+        for i in range(24):a(cl,'每小时温度',f'{i:02d} 时 · 温度 °C','weather',('weather','temperature','byInRaidHour',i),-50,55)
+
+
+    def player(self):
+        a=self.add;p=self.pmc
+        a('角色属性','等级与进度','PMC 等级','p','Info.Level',1,len(self.levels),note='修改时同步到该等级的起始经验')
+        a('角色属性','等级与进度','累计经验','p','Info.Experience',0,self.levels[-1],note='修改时自动换算等级，等级与经验二选一')
+        a('角色属性','等级与进度','重置 Scav 等待','p','Info.SavageLockTime',typ='bool',virtual=False,note='将当前冷却截止时间归零')
+        for key,n in [('Energy','能量'),('Hydration','水分')]:
+            cap=p['Health'][key]['Maximum']
+            self.quick('恢复状态',a('角色属性','当前状态',n,'p','Health.'+key+'.Current',0,cap,'float'),cap)
+        for key,n in BODY.items():
+            cap=p['Health']['BodyParts'][key]['Health']['Maximum']
+            self.quick('恢复状态',a('角色属性','当前状态',n+' · 生命值','p','Health.BodyParts.'+key+'.Health.Current',0,cap,'float'),cap)
+        for i,x in enumerate(p['Skills']['Common']):
+            name=x['Id']
+            if name not in SK:continue
+            a('技能专精','常用技能  ·  100 点为一级',SK[name],'p',('Skills','Common',i,'Progress'),0,5100,'float',note=name,tag='技能点数')
+        for i,x in enumerate(p['Skills'].get('Mastering',[])):
+            if isinstance(x,dict) and 'Progress' in x:
+                a('技能专精','武器专精',str(x.get('Id',i)),'p',('Skills','Mastering',i,'Progress'),0,10000,'float')
+        for tid,name in self.traders.items():
+            if tid not in p['TradersInfo'] or name=='X':continue
+            ref=self.rt/DB/'traders'/tid/'base.json'
+            if not ref.is_file():continue
+            levels=js(read(ref)).get('loyaltyLevels',[])
+            if not levels:continue
+            group=name if name!='Btr' else 'BTR 司机'
+            for key,label,lo,hi,typ in [('standing','声望',-10,20,'float'),('salesSum','累计交易额',0,2000000000,'int'),('loyaltyLevel','忠诚等级',1,len(levels),'int'),('unlocked','解锁商人',0,1,'bool')]:
+                a('商人关系',group,label,'p',('TradersInfo',tid,key),lo,hi,typ,note='可能由游戏按声望与等级重新计算' if key=='loyaltyLevel' else '')
+    def inventory(self):
+        self.inv=inv=self.pmc['Inventory']
+        itemdata=read(self.rt/DB/'templates/items.json')
+        self.catalog_hash=sha(itemdata)
+        items=js(itemdata)
+        locale=self.rt/DB/'locales/global'
+        lang=js(read(locale/'ch.json')) if (locale/'ch.json').is_file() else js(read(locale/'en.json'))
+        self.items=items;self.stacks={};self.names={};self.goods={};self.catalog=[]
+        book=js(read(self.rt/DB/'templates/handbook.json'))
+        self.icons=icon_info(book)
+        self.kinds={t:items.get(rec.get('_parent'),{}).get('_name','') for t,rec in items.items()}
+        self.bundles={};self.sizes={};self.disabled={}
+        for preset in self.doc(G).get('ItemPresets',{}).values():
+            parts=preset.get('_items') or []
+            if not parts:continue
+            first=parts[0];tid=first['_tpl']
+            if first.get('_id')!=preset.get('_parent') or (tid in self.bundles and preset.get('_encyclopedia')!=tid):continue
+            seen=set()
+            for j,it in enumerate(parts):
+                if it.get('_tpl') not in items or it.get('_id') in seen or (j and (it.get('parentId') not in seen or not it.get('slotId'))):break
+                seen.add(it['_id'])
+            else:self.bundles[tid]=parts
+        for tid,rec in items.items():
+            if rec.get('_type')!='Item':continue
+            name=lang.get(tid+' Name') or lang.get(tid+' ShortName') or rec.get('_name',tid)
+            self.names[tid]=name
+            prop=rec.get('_props',{});kind=self.kinds[tid]
+            why='';note=''
+            w,h,stack=[prop.get(k,0)for k in ('Width','Height','StackMaxSize')]
+            if prop.get('QuestItem') or kind in ('QuestItem','DialogItem'):why='任务或剧情专用'
+            elif kind=='BuiltInInserts':why='随防具装配的内衬'
+            elif kind=='Dogtags':why='狗牌需要击杀和身份信息'
+            elif kind not in TYPES or prop.get('NotShownInSlot'):why='场景或系统专用模板'
+            elif not re.fullmatch('[a-f0-9]{24}',tid) or not all(type(v)==int and 0<v<=2000000000 for v in (w,h,stack)) or max(w,h)>20:why='模板规格异常'
+            elif re.search(r'(?i)^(?:weapon_)?test_|(?:^|[ _-])(debug|dummy|settings)(?:$|[ _-])',rec.get('_name','')) or not (lang.get(tid+' Name') or lang.get(tid+' ShortName')):why='测试或未命名模板'
+            elif kind=='AmmoBox':
+                try:
+                    slot=prop['StackSlots'][0];ammo=slot['_props']['filters'][0]['Filter'][0]
+                    cap=items[ammo]['_props']['StackMaxSize'];amount=slot['_max_count']
+                    req(self.kinds[ammo]=='Ammo' and cap>0 and 0<amount<=500 and slot['_name']=='cartridges','弹药模板异常')
+                    parts=[dict(_id='box',_tpl=tid)]
+                    for i,offset in enumerate(range(0,amount,cap)):
+                        parts.append(dict(_id=str(i),_tpl=ammo,parentId='box',slotId='cartridges',location=i,upd=dict(StackObjectsCount=min(cap,amount-offset))))
+                    self.bundles[tid]=parts;note=f'内含 {amount} 发'
+                except (IndexError,KeyError,ValueError,TypeError):why='缺少装箱配置'
+            elif tid in self.bundles:
+                note='原厂预设 · '+str(len(self.bundles[tid])-1)+' 个配件'
+            elif any(x.get('_required') for x in prop.get('Slots') or []):
+                if kind in ('Armor','Helmet','PlateCarrier'):
+                    parts=[dict(_id='armor',_tpl=tid)]
+                    for slot in prop['Slots']:
+                        if not slot.get('_required'):continue
+                        opts=[x for f in slot['_props'].get('filters',[]) for x in f.get('Filter',[]) if self.kinds.get(x)=='BuiltInInserts']
+                        if len(opts)!=1:why='缺少完整防具预设';break
+                        parts.append(dict(_id=str(len(parts)),_tpl=opts[0],parentId='armor',slotId=slot['_name']))
+                    if not why:self.bundles[tid]=parts;note='带固定内衬'
+                elif kind in ('AssaultRifle','MarksmanRifle') and rec.get('_name') in ('weapon_x_products_x17_scar_17_762x51','weapon_theakguy_ak50_127x99'):
+                    parts=self.basic_assembly(tid)
+                    if parts:
+                        self.bundles[tid]=parts
+                        note='基础组装 · '+str(len(parts)-1)+' 个配件'
+                    else:why='必需配件缺失或冲突'
+                elif prop.get('weapClass'):why='缺少完整武器预设'
+                else:note='独立配件'
+            if why:self.disabled[tid]=why
+            else:
+                self.goods[tid]=prop
+                for part in self.bundles.get(tid,[])[1:]:
+                    info=items[part['_tpl']]['_props']
+                    w+=sum(max(0,int(info.get('ExtraSize'+side) or 0))for side in ('Left','Right'))
+                    h+=sum(max(0,int(info.get('ExtraSize'+side) or 0))for side in ('Up','Down'))
+                self.sizes[tid]=(w,h)
+            self.catalog.append(dict(id=tid,name=name,cat='仅供查询' if why else TYPES[kind],stack=stack,w=w,h=h,
+                keyword=(lang.get(tid+' ShortName')or '')+' '+rec.get('_name',''),icon=self.icons.get(tid,''),note=note,reason=why))
+        self.catalog.sort(key=lambda x:(bool(x['reason']),x['cat']!='货币',x['cat'],x['name']))
+        ls=inv['items'];sid=inv['stash'];self.byid={x['_id']:x for x in ls}
+        req(len(ls)==len(self.byid),'仓库存在重复物品标识，暂停编辑。')
+        storeitem=self.byid.get(sid,{})
+        grids=items.get(storeitem.get('_tpl'),{}).get('_props',{}).get('Grids',[])
+        self.grid=next((g['_props']for g in grids if g.get('_name')=='hideout'),{})
+        self.width=self.grid.get('cellsH',0);self.height=self.grid.get('cellsV',0)
+        self.stock=[];self.money=defaultdict(int)
+        byparent=defaultdict(list)
+        for x in ls:byparent[x.get('parentId')].append(x)
+        def extra(uid,seen):
+            req(uid not in seen,'物品出现循环引用，无法计算尺寸。')
+            seen.add(uid)
+            # Conservatively reserve possible protrusions. Only place new objects in fully unused bottom rows.
+            amount=0
+            for child in byparent[uid]:
+                props=items.get(child['_tpl'],{}).get('_props',{})
+                if not props:return self.height
+                amount+=sum(max(0,int(props.get('ExtraSize'+d,0))) for d in ('Left','Right','Up','Down'))
+                amount+=extra(child['_id'],seen)
+            return amount
+        self.start=0
+        for i,x in enumerate(ls):
+            if x.get('parentId')!=sid:continue
+            tid=x['_tpl'];prop=items.get(tid,{}).get('_props',{})
+            loc=x.get('location'); upd=x.get('upd')or {}
+            if not isinstance(loc,dict) or not prop or 'y' not in loc or 'x' not in loc or x.get('slotId')!='hideout':
+                self.start=self.height;continue
+            y,xpos=loc['y'],loc['x']
+            h=prop['Width' if loc.get('r')in(1,'Vertical') else 'Height']
+            if byparent[x['_id']] and (prop.get('Slots') or prop.get('Chambers')):h+=extra(x['_id'],set())
+            self.start=max(self.start,y+h)
+            count=upd.get('StackObjectsCount',1)
+            title=self.names.get(tid,tid);pos=f'第 {y+1} 行 · 第 {xpos+1} 列'
+            self.stock.append((tid,i,title,pos,count))
+            if tid in CURRENCY:self.money[title]+=count
+            group='货币堆叠' if tid in CURRENCY else '仓库物品'
+            def additem(k,label,lo=0,hi=1,typ='int',default=None):
+                path=('Inventory','items',i,'upd')+tuple(k.split('.'))
+                key=self.add('仓库管理',group,title+' · '+label,'p',path,lo,hi,typ,note=pos,virtual=default,tag='搜刮标记' if typ=='bool' else '')
+                if key:
+                    self.stacks[key]=i
+                    self.fields[key].update(tpl=tid,icon=self.icons.get(tid,''))
+            if prop.get('StackMaxSize',1)>1:additem('StackObjectsCount','数量',1,prop['StackMaxSize'],default=count)
+            if 'Repairable'in upd:additem('Repairable.Durability','耐久',0,upd['Repairable']['MaxDurability'],'float')
+            if 'MedKit'in upd:additem('MedKit.HpResource','医疗余量',0,prop.get('MaxHpResource',1),'float')
+            if 'Key'in upd:additem('Key.NumberOfUsages','已用次数',0,prop.get('MaximumNumberOfUsage',0))
+            if tid not in CURRENCY:additem('SpawnedInSession','战局内发现',typ='bool',default=bool(upd.get('SpawnedInSession')))
+        self.room=max(0,self.height-self.start)*self.width
+        self.stash='  ·  '.join(k+' '+format(v,',')for k,v in self.money.items())+f'    /    底部可用 {self.room} 格'
+        self.index_stock(byparent)
+    def basic_assembly(self,tid):
+        parts=[dict(_id='base',_tpl=tid)]
+        occupied={tid}
+        blocked=set(self.items[tid]['_props'].get('ConflictingItems') or [])
+        for parent in parts:
+            for slot in self.items[parent['_tpl']]['_props'].get('Slots') or []:
+                if not slot.get('_required') and slot['_name']!='mod_magazine':continue
+                filters=slot['_props']['filters']
+                if len(filters)!=1 or len(parts)>32:return None
+                options=filters[0]
+                for child in options.get('Filter',[]):
+                    if child in blocked or child in occupied or child in (options.get('ExcludedFilter') or []):continue
+                    record=self.items.get(child,{})
+                    if record.get('_type')!='Item' or record['_props'].get('QuestItem'):continue
+                    conflicts=record['_props'].get('ConflictingItems') or []
+                    if occupied.intersection(conflicts):continue
+                    parts.append(dict(_id=str(len(parts)),_tpl=child,parentId=parent['_id'],slotId=slot['_name']))
+                    occupied.add(child)
+                    blocked.update(conflicts)
+                    break
+                else:return None
+        return parts
+    def index_stock(self,children):
+        self.removable={}; self.stockRows=[]
+        # Inventory references elsewhere in the save (insurance, favorites, shortcuts, etc.) stay intact.
+        refs=set()
+        def scan(v):
+            if v is self.inv['items']:return
+            if isinstance(v,dict):
+                for k,x in v.items():scan(k);scan(x)
+            elif isinstance(v,list):
+                for x in v:scan(x)
+            elif isinstance(v,str) and v in self.byid:refs.add(v)
+        scan(self.doc(self.profile))
+        nodes=set()
+        def collect(it,path,selectable,depth):
+            uid=it['_id'];tpl=it['_tpl']
+            req(depth<=48 and uid not in nodes,'仓库容器层级异常。')
+            nodes.add(uid)
+            group={uid}
+            name=self.names.get(tpl,tpl)
+            grids={g.get('_name')for g in self.items.get(tpl,{}).get('_props',{}).get('Grids',[]) or []}
+            for ch in children[uid]:
+                loc=ch.get('location')
+                nested=selectable and ch.get('slotId')in grids and isinstance(loc,dict)
+                where=path+' › '+name
+                if nested:where+=f" ({loc.get('x',0)+1},{loc.get('y',0)+1})"
+                group.update(collect(ch,where,nested,depth+1))
+            if selectable:
+                reason='存在保险、收藏或其他存档引用' if refs.intersection(group) else ''
+                if not reason:self.removable[uid]=group
+                count=(it.get('upd')or {}).get('StackObjectsCount',1)
+                self.stockRows.append(dict(id=tpl,uid=uid,name=name,cat='容器内部' if depth else '仓库顶层',pos=path,
+                    qty=count,children=len(group)-1,icon=self.icons.get(tpl,''),reason=reason))
+            return group
+        for tid,i,title,pos,count in self.stock:collect(self.inv['items'][i],pos,True,0)
+        self.stockRows.sort(key=lambda x:x['cat']!='仓库顶层')
+    def remove_plan(self,remove,changes,parsed):
+        if not remove:return
+        req(self.profile and isinstance(remove,list) and self.removable,'未选择可移除的物品。')
+        dropped=set();mapped={x['uid']:x for x in self.stockRows}
+        for uid in remove:
+            req(uid in self.removable,'物品无法移除，可能已移动或仍被引用。')
+            group=self.removable[uid]
+            req(dropped.isdisjoint(group),'不能同时删除容器和其中的物品。请只选其中一项。')
+            dropped.update(group)
+            x=mapped[uid]
+            self.titles[self.who].append('移除 '+x['name']+' × '+str(x['qty']))
+            changes.append(dict(name='移除 · '+x['name']+'  '+x['pos'],old='× '+str(x['qty']),new='连同 '+str(x['children'])+' 项' if x['children'] else '整堆移除',file='角色存档'))
+            for child in sorted(group-{uid}):
+                sub=self.byid[child];tpl=sub['_tpl'];qty=(sub.get('upd') or {}).get('StackObjectsCount',1)
+                changes.append(dict(name='    └ '+self.names.get(tpl,tpl),old='× '+str(qty),new='随上项移除',file='角色存档'))
+        rows=DropRows(i for i,x in enumerate(self.inv['items']) if x['_id']in dropped)
+        req(not any(self.stacks.get(k) in rows for k in parsed),'同一件物品已修改数值，请先撤下删除或重置修改。')
+        return rows
+    def grant(self,cart,mailbox=None,ids=None):
+        if not cart:return []
+        req(self.profile and self.goods and isinstance(cart,list),'找不到可用角色或物品。')
+        mail=mailbox is not None
+        req(mail or (self.width and self.height),'找不到可用仓库。')
+        slots=set();add=[];roots=0
+        if ids is None:ids=set(self.byid)
+        for line in cart:
+            tid=line['id'];req(tid in self.goods,'该模板不能作为独立物品发放。')
+            p=self.goods[tid];stack=p['StackMaxSize'];cnt=num(line['qty'],1,min(2000000000,stack*300))
+            found=bool(line.get('fir')) and self.kinds[tid]!='Money'
+            self.titles[self.who].append(('邮件附件 ' if mail else '新增 ')+self.names[tid]+' × '+str(cnt))
+            while cnt:
+                roots+=1
+                req(roots<=(80 if mail else 400),'单封邮件最多 80 堆附件。' if mail else '单次最多加入 400 个物品堆。')
+                w,h=self.sizes[tid];chosen=None
+                if not mail:
+                    for y in range(self.height-h,self.start-1,-1):
+                        for x in range(self.width-w+1):
+                            cells={(x+dx,y+dy) for dx in range(w)for dy in range(h)}
+                            if slots.isdisjoint(cells):chosen=(x,y);slots|=cells;break
+                        if chosen:break
+                    req(chosen is not None,'仓库底部连续空格不足，无法放入 '+self.names[tid]+'。请整理仓库、减少数量或改用物资邮件。')
+                bundle=self.bundles.get(tid) or [dict(_id='root',_tpl=tid)]
+                ids_new={q['_id']:fresh(ids) for q in bundle}
+                take=min(stack,cnt)
+                for j,q in enumerate(bundle):
+                    req(len(add)<2000,'一次包含的配件过多，请分批操作。')
+                    tpl=q['_tpl'];pr=self.items[tpl]['_props']
+                    upd=dict(q.get('upd')or {})
+                    it=dict(_id=ids_new[q['_id']],_tpl=tpl)
+                    if j:
+                        it.update(parentId=ids_new[q['parentId']],slotId=q['slotId'])
+                        if 'location'in q:it['location']=q['location']
+                    else:
+                        upd['StackObjectsCount']=take
+                        it.update(parentId=mailbox if mail else self.inv['stash'],slotId='main' if mail else 'hideout')
+                        if not mail:it['location']=dict(x=chosen[0],y=chosen[1],r=0,isSearched=True)
+                    if found:upd['SpawnedInSession']=True
+                    else:upd.pop('SpawnedInSession',None)
+                    if pr.get('MaxHpResource',0)>0:upd['MedKit']={'HpResource':pr['MaxHpResource']}
+                    if pr.get('MaximumNumberOfUsage',0)>0:upd['Key']={'NumberOfUsages':0}
+                    if pr.get('MaxDurability',0)>0:upd['Repairable']={'Durability':pr['MaxDurability'],'MaxDurability':pr['MaxDurability']}
+                    if pr.get('MaxRepairResource',0)>0:upd['RepairKit']={'Resource':pr['MaxRepairResource']}
+                    if pr.get('MaxResource',0)>0:
+                        if self.kinds[tpl] in ('Food','Drink'):upd['FoodDrink']={'HpPercent':pr['MaxResource']}
+                        elif self.kinds[tpl]=='Fuel':upd['Resource']={'Value':pr['MaxResource']}
+                    if upd:it['upd']=upd
+                    add.append(it)
+                cnt-=take
+        return add
+    def mail_plan(self,mail,edits,changes,ids):
+        if not mail:return 0
+        req(self.profile and self.goods and isinstance(mail,dict),'请选择收件角色。')
+        text=mail.get('text','')
+        req(isinstance(text,str) and 0<len(text.strip())<=240 and all(c.isprintable() and c not in '<>' for c in text),'请输入 1 到 240 字的单行正文，不能包含尖括号或控制字符。')
+        hours=num(mail.get('hours'),1,720)
+        stash=fresh(ids)
+        data=self.grant(mail.get('items'),stash,ids)
+        req(data,'请至少选择一件邮件附件。')
+        message=dict(_id=fresh(ids),uid=SYSTEM,type=7,dt=int(time.time()),text=text.strip(),hasRewards=True,rewardCollected=False,
+            items=dict(stash=stash,data=data),maxStorageTime=hours*3600)
+        profile_data=self.doc(self.profile);dialogs=profile_data.get('dialogues',{})
+        req(isinstance(dialogs,dict),'角色邮件格式异常，无法追加。')
+        path=('dialogues',SYSTEM)
+        if SYSTEM in dialogs:
+            old=dialogs[SYSTEM]
+            req(isinstance(old,dict) and old.get('_id')==SYSTEM and old.get('type')==7 and isinstance(old.get('messages'),list),'系统会话格式异常，已停止写入。')
+            edits[path+('messages',len(old['messages']))]=message
+            for key in ['new','attachmentsNew']:
+                v=old.get(key,0)
+                req(type(v)==int and 0<=v<2147483647,'系统邮件计数异常。')
+                edits[path+(key,)]=v+1
+        else:
+            thread=dict(_id=SYSTEM,type=7,pinned=False,messages=[message],new=1,attachmentsNew=1)
+            if 'dialogues' in profile_data:edits[path]=thread
+            else:edits[('dialogues',)]={SYSTEM:thread}
+        changes.append(dict(name='系统邮件 · '+text.strip(),old='领取期限',new=str(hours)+' 小时',file='角色存档'))
+        for order in mail['items']:
+            tid=order['id']
+            changes.append(dict(name='附件 · '+self.names[tid],old='游戏中领取',new='× '+str(order['qty'])+('  战局内发现' if order.get('fir') and self.kinds[tid]!='Money' else ''),file='角色存档'))
+        return sum(it['parentId']==stash for it in data)
+    def prepare(self,values,cart,remove=None,mail=None):
+        self.titles=defaultdict(list);edits=defaultdict(dict);changes=[];parsed={}
+        for k,x in values.items():
+            req(k in self.fields,'不适配的设置，请重读当前版本。')
+            v=self.fields[k];typ=v['kind'];f,path=self.links[k]
+            if typ=='bool':
+                req(x in ('开启','关闭'),'开关值无效。');val=x=='开启'
+            elif typ=='enum':
+                req(x in v['options'],'枚举值无效');val=x
+            else:
+                try:val=num(x,v['min'],v['max'],typ=='int')
+                except ValueError as err:raise ValueError(v['title']+'  ·  '+str(err))
+            if display(val)==v['value']:continue
+            parsed[k]=val
+        lk='p/characters.pmc.Info.Level';ek='p/characters.pmc.Info.Experience'
+        req(not(lk in parsed and ek in parsed),'等级与经验会自动联动。请只改其中一项，另一项点重置。')
+        if lk in parsed:parsed[ek]=self.levels[parsed[lk]-1]
+        elif ek in parsed:parsed[lk]=bisect.bisect_right(self.levels,parsed[ek])
+        for left,right in self.pairs:
+            if not left or not right or (left not in parsed and right not in parsed):continue
+            def final(k):return float(parsed.get(k,self.fields[k]['value']))
+            req(final(left)<=final(right),self.fields[left]['group']+' · '+self.fields[left]['title']+' 不能高于上限。')
+        for k,val in parsed.items():
+            v=self.fields[k];f,path=self.links[k]
+            if display(val)==v['value']:continue
+            if path[-1]=='SavageLockTime':val=0
+            if path[-1] in ('overrideCraftTimeSeconds','overrideBuildTimeSeconds'):req(val!=0,'建造与制作时间请使用 -1 或正整数。')
+            label=v['group']+' / '+v['title']
+            if k in self.stacks:label+='  '+v['note']
+            if k in self.stacks and not self.inv['items'][self.stacks[k]].get('upd'):
+                edits[f].setdefault(path[:6],{})[path[6]]=val
+            else:edits[f][path]=val
+            self.titles[self.who if f==self.profile else 'rules'].append(v['title'])
+            changes.append(dict(name=label,old=v['value'],new=display(val),file=Path(f).name if f!=self.profile else '角色存档'))
+        ids=set(getattr(self,'byid',{}))
+        dropped=self.remove_plan(remove,changes,parsed)
+        if dropped:edits.setdefault(self.profile,{})
+        additions=self.grant(cart,ids=ids)
+        mailed=self.mail_plan(mail,edits[self.profile],changes,ids) if mail else 0
+        if additions:
+            for i,item in enumerate(additions,len(self.inv['items'])):
+                edits[self.profile][('characters','pmc','Inventory','items',i)]=item
+            for line in cart:
+                changes.append(dict(name='新增 · '+self.names[line['id']],old='仓库底部',new='× '+str(line['qty'])+('  战局内发现' if line.get('fir') and self.kinds[line['id']]!='Money' else ''),file='角色存档'))
+        req(bool(changes),'没有实际变化。')
+        plans={}
+        for f,ops in edits.items():
+            raw=self.raw[f];patch=make_patch(raw,ops);out=transform(raw,patch)
+            req(transform(out,patch,True)==raw,'回退预检失败，未写入。')
+            after=js(out)
+            for path,val in ops.items():req(get(after,path)==val,'字段写入预检失败。')
+            if f==CFG+'weather.json':
+                for weights in after['weather']['weatherPresetWeight'].values():req(sum(weights.values())>0,'至少保留一种非零的天气权重。')
+            steps=[patch]
+            if dropped and f==self.profile:
+                delta=make_patch(out,{BAG:dropped})
+                final=transform(out,delta)
+                req(transform(final,delta,True)==out,'删除还原预检失败。')
+                req(get(js(final),BAG)==[x for i,x in enumerate(get(after,BAG)) if i not in dropped],'物品删除预检失败。')
+                steps.append(delta);out=final
+            plans[f]=dict(a=sha(raw),b=sha(out),steps=steps,undo=False)
+        return plans,dict(changes=changes,count=len(plans),stacks=sum(x['parentId']==self.inv['stash'] for x in additions),mailed=mailed,removed=len(dropped or ()),character=self.profile in plans)
+    def result(self):
+        return dict(users=self.users,who=self.who,fp=self.fp,fields=list(self.fields.values()),catalog=getattr(self,'catalog',[]),
+            stock=self.stockRows,stash=self.stash,presets=self.presets)
+
+
+def idle():
+    import subprocess,csv
+    req(not (HOME.parent/'pending.json').exists(),'请先在模组管理器回退中断的模组操作。')
+    result=subprocess.run([str(Path(os.environ['SystemRoot'])/'System32/tasklist.exe'),'/fo','csv','/nh'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=0x08000000,timeout=12,check=True)
+    running={row[0].lower()for row in csv.reader(result.stdout.decode('mbcs','replace').splitlines()) if row}
+    if running.intersection({'server.exe','launcher.exe','spt.server.exe','spt.launcher.exe','escapefromtarkov.exe','escapefromtarkov_be.exe'}):
+        helper=HOME.parent/'SPT-ModManager.exe';guard(helper)
+        req(subprocess.run([str(helper),'--idle'],creationflags=0x08000000,timeout=12).returncode==0,'请先正常退出本目录的游戏、服务端和启动器。')
+    req(js(read(ROOT/CFG/'core.json')).get('compatibleTarkovVersion')=='1.3.5.1.48982','游戏版本不匹配。')
+    verify_root()
+def verify_root():
+    guard(ROOT)
+    cfg=js(read(HOME.parent/'game.json'))
+    req(Path(cfg['game'])/'SPT_Runtime'==ROOT and cfg.get('build')=='5.0.0-48982','绑定目录已变化，请重新启动。')
+    bound=os.environ.get('SPT_WORKSHOP_GAME')
+    if bound:req(Path(bound)==ROOT.parent,'工坊和管理器的游戏路径不一致。')
+    key=os.environ.get('SPT_WORKSHOP_KEY') or cfg.get('identity')
+    pin=HOME.parent/'installation.id';guard(pin)
+    if pin.is_file():req(js(read(pin))==key,'工具记录不属于当前安装。')
+    if key:
+        req(re.fullmatch('[0-9A-F]{48}',key) and cfg.get('identity',key)==key,'目录记录异常。')
+        for i,path in enumerate([ROOT.parent,ROOT]):
+            stat=path.stat()
+            actual=f'{stat.st_dev & 0xffffffff:08X}{stat.st_ino & 0xffffffffffffffff:016X}'
+            req(key[i*24:i*24+24]==actual,'游戏文件夹已被替换，请重新定位。')
+def dispatch(o):
+    global ROOT
+    binding=js(read(HOME.parent/'game.json'))
+    req(binding['build']=='5.0.0-48982','不匹配的安装版本。')
+    ROOT=Path(binding['game'])/'SPT_Runtime'
+    guard(ROOT)
+    req(ROOT.is_absolute() and ROOT.drive.lower()==HOME.drive.lower() and not HOME.is_relative_to(ROOT.parent) and not ROOT.parent.is_relative_to(HOME.parent),'游戏与工坊需要同盘分开放置。')
+    req(Path(__file__).resolve()==HOME/'src/studio.py','修改器路径发生变化。')
+    verify_root()
+    cmd=o['cmd'];who=o.get('who','')
+    hist=History(ROOT,HOME,idle)
+    req(not who or profile(who),'角色标识无效。')
+    if cmd=='recover':
+        hist.recover();return {}
+    if cmd=='undo':
+        side=o['side'];req(side=='rules' or (side==who and profile(who)),'还原目标无效。')
+        hist.undo(side,o['whole']);return {}
+    if cmd=='load' and hist.pending.exists():return {'pending':True}
+    req(not hist.pending.exists(),'存在中断操作，请先回退。')
+    s=Studio(ROOT,who)
+    if cmd=='load':
+        result=s.result();result['history']=hist.report(s.who)
+        if hist.damaged:s.notices.append(f'检测到 {hist.damaged} 个异常批次，已跳过显示。请检查 Tuner/history。')
+        result['warning']=' '.join(s.notices[:3])
+        return result
+    req(cmd in ('preview','apply'),'操作无效。')
+    req(s.fp==o['fp'],'游戏文件已在外部发生变化。请重读数据后再修改。')
+    plans,view=s.prepare(o.get('values',{}),o.get('cart',[]),o.get('remove'),o.get('mail'))
+    request=[s.who,s.fp,o.get('values',{}),o.get('cart',[]),o.get('remove'),o.get('mail')]
+    digest=sha(enc([view,request]).encode())
+    if cmd=='apply':
+        req(o.get('digest')==digest,'预览内容发生变化，已取消。')
+        hist.commit(plans,s.titles)
+    view['digest']=digest
+    return view
+if __name__=='__main__':
+    try:print(enc(dispatch(json.load(sys.stdin))))
+    except Exception as err:print(enc(dict(error=str(err)or type(err).__name__)))

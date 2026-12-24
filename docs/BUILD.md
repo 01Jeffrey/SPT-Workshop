@@ -1,0 +1,35 @@
+# 构建与验证
+
+## 环境
+
+- Windows 10 / 11 x64、.NET Framework 4.8，系统目录下应有 Framework64 的 C# 编译器和 WPF 程序集。
+- PowerShell 7。请从交互式桌面运行带窗口的模拟测试。
+- 标准 CPython 3.14 x64 安装，包含 `Lib`、`python314.dll`、VC 运行库与 `LICENSE.txt`。无需 pip 依赖。
+- 给工作目录保留写入权限，使用较短的本地路径。运行测试前退出同名的游戏、服务端、启动器和工坊进程。
+
+## 常用命令
+
+```powershell
+.\build.ps1
+.\build.ps1 -Test
+.\build.ps1 -Test -Python 'E:\Tools\Python314\python.exe'
+```
+
+脚本在项目下生成独立的 `.build-*` 目录，临时重定向子进程的临时目录。编译时按发布结构组合源码，用 WPF 绘制图标，从本机 Python 提取运行组件。打包输入由 `tools/package.py` 列出。成功后运行包写入 `dist`，脚本退出时清理本轮工作目录并恢复环境变量。若进程被强制结束或遇到文件占用，请确认没有测试程序在运行，再检查对应的临时目录。
+
+`-Test` 会检查模组导入与撤回、跨角色保护、路径移动、窗口交互、满仓邮件、删除嵌套内容、预览变更拒绝和多步撤销。测试中的 Server 和 Launcher 由 `tests/Fake.cs` 临时编译。
+
+## 可选数据库检查
+
+```powershell
+.\build.ps1 -Test -DatabaseGame 'E:\Games\SPT'
+```
+
+这一项读取匹配版本的本地数据库和服务端配置，使用合成角色验证模板与字段。已修改的数据库可能导致与原版基准相关的断言失败。不要把本地安装目录提交到仓库。
+
+## 发布前
+
+1. 检查 `src/manager/Version.cs`、`docs/guide.txt`、构建入口、打包脚本和便携测试的版本号一致。
+2. 从干净的检出目录运行 `.\build.ps1 -Test`，检查退出码、包清单与 SHA-256。
+3. 核对许可和第三方组件。二进制分发时保留项目许可与 Python 许可。
+4. 只分享生成的 ZIP。使用过的安装目录可能包含路径绑定、还原记录和玩家信息。

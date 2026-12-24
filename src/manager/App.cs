@@ -1,0 +1,551 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Markup;
+using System.Windows.Threading;
+using System.Runtime.InteropServices;
+using Dialog=Microsoft.Win32.OpenFileDialog;
+using Forms=System.Windows.Forms;
+
+namespace Harbor
+{
+    partial class App
+    {
+        Window w;
+        Engine e;
+        int page,filter;
+        bool busy,verified,starting,preview,editing,previouslyRunning;
+        Studio studio;
+        bool EditorBusy {get{return studio!=null && studio.Working;}}
+        int DraftCount {get{return studio==null?0:studio.PendingCount;}}
+        void SyncModes(){
+            bool idle=!busy && !EditorBusy && !starting;
+            B("ModMode").IsEnabled=B("Workshop").IsEnabled=idle;
+            Show("DraftDot",DraftCount>0);
+            B("Workshop").ToolTip=DraftCount==0?"修改规则、角色和仓库  ·  Ctrl+2":"有 "+DraftCount+" 项待应用，点击继续编辑";
+        }
+        void SwitchMode(bool editor){
+            if(busy||EditorBusy||starting||editor==editing)return;
+            if(editor && studio==null){
+                var module=new Studio();
+                var host=Find<Grid>("EditorPanel");var nav=Find<StackPanel>("StudioNav");
+                host.Children.Clear();nav.Children.Clear();
+                module.Attach(w,e,host,nav,preview,OpenSaves,SyncModes);
+                studio=module;
+            }
+            editing=editor;
+            Show("ManagerMenu",!editing);Show("ManagerFooter",!editing);Show("ManagerPanel",!editing);
+            Show("EditorMenu",editing);Show("EditorPanel",editing);
+            B("ModMode").Background=Color(editing?"Transparent":"#29483D");
+            B("ModMode").Foreground=Color(editing?"#ADBCC0":"#9AE7C9");
+            B("Workshop").Background=Color(editing?"#483923":"Transparent");
+            B("Workshop").Foreground=Color(editing?"#FFD48B":"#ADBCC0");
+            B("ModMode").FontWeight=editing?FontWeights.Normal:FontWeights.Bold;
+            B("Workshop").FontWeight=editing?FontWeights.Bold:FontWeights.Normal;
+            Keyboard.ClearFocus();SyncModes();
+            if(editor)studio.Activate();else Reload();
+        }
+        void OpenSaves(string name){
+            SwitchMode(false);Page(2);Reload();
+            if(!String.IsNullOrWhiteSpace(name)){
+                var option=C("Profiles").Items.OfType<PlayerFile>().FirstOrDefault(x=>Fs.CI.Equals(x.File,name));
+                if(option!=null)C("Profiles").SelectedItem=option;
+            }
+        }
+        List<Row> rows=new List<Row>(),archives=new List<Row>();
+        List<string> outside=new List<string>();
+        List<SavePoint> points=new List<SavePoint>();
+        class PlayerFile {
+            public string File {get;set;}
+            public string Display {get;set;}
+            public override string ToString(){return Display;}
+        }
+        string PlayerName(string file){
+            try{
+                string path=Fs.Safe(e.ProfileDir,file);Fs.Guard(path);
+                if(!File.Exists(path))return "仅有备份  ·  "+file;
+                var root=Fs.Read<Dictionary<string,object>>(path);
+                var c=(Dictionary<string,object>)root["characters"];
+                var p=(Dictionary<string,object>)c["pmc"];
+                var info=(Dictionary<string,object>)p["Info"];
+                return info["Nickname"]+"   ·   Lv."+info["Level"]+"   ·   "+file;
+            }catch{return file;}
+        }
+        string PlayerId(){var player=C("Profiles").SelectedItem as PlayerFile;return player==null?null:player.File;}
+        DispatcherTimer timer;
+        string home=AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+        T Find<T>(string name) where T : FrameworkElement {return (T)w.FindName(name);}
+        Button B(string name){return Find<Button>(name);}
+        TextBlock T(string name){return Find<TextBlock>(name);}
+        ComboBox C(string name){return Find<ComboBox>(name);}
+        void Show(string name,bool yes){Find<FrameworkElement>(name).Visibility=yes?Visibility.Visible:Visibility.Collapsed;}
+        static Brush Color(string hex){return (Brush)new BrushConverter().ConvertFromString(hex);}
+        void Alert(string message){MessageBox.Show(w,message,"SPT 模组管理器",MessageBoxButton.OK,MessageBoxImage.Warning);}
+        bool Confirm(string message,string title){return MessageBox.Show(w,message,title,MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)==MessageBoxResult.Yes;}
+        void Info(string msg,bool warning=false)
+        {
+            Show("Notice",!String.IsNullOrEmpty(msg));
+            T("Message").Text=msg;
+            T("Message").Foreground=Color(warning?"#F4CE8C":"#99E7C7");
+            Find<Border>("Notice").Background=Color(warning?"#372F21":"#1B382F");
+        }
+        static string Error(Exception ex){return ex.GetBaseException().Message;}
+        void Try(Action action){try{action();}catch(Exception ex){Alert(Error(ex));}}
+        void Click(string name,Action action){B(name).Click+=(s,a)=>{if(!busy)Try(action);};}
+        void Explore(string path){Fs.Guard(path);Process.Start(new ProcessStartInfo("explorer.exe","\""+path+"\""){UseShellExecute=true});}
+
+        [STAThread]
+        static int Main(string[] args)
+        {
+            if(args.Length==1 && args[0]=="--idle"){
+                try{
+                    var game=Install.Open(AppDomain.CurrentDomain.BaseDirectory,true);
+                    game.Idle();return 0;
+                }catch{return 1;}
+            }
+            bool check=args.Length==1 && args[0]=="--check";
+            try{
+                bool owner;
+                using(var mutex=new Mutex(true,@"Local\SPTLocalManager-48982",out owner)){
+                    if(!owner){if(!check)MessageBox.Show("管理器已经打开。");return 2;}
+                    var app=new Application();
+                    var ui=new App();ui.preview=check;
+                    if(check)Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"checks"));
+                    ui.Init();
+                    if(check){ui.Verify();return 0;}
+                    app.DispatcherUnhandledException+=(s,a)=>{a.Handled=true;ui.Alert(Error(a.Exception));};
+                    app.Run(ui.w);
+                    GC.KeepAlive(mutex);
+                }
+                return 0;
+            }catch(OperationCanceledException){return 0;}catch(Exception ex){
+                if(check)File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,@"checks\error.txt"),ex.ToString());
+                else MessageBox.Show(Error(ex),"SPT 模组管理器",MessageBoxButton.OK,MessageBoxImage.Error);
+                return 1;
+            }
+        }
+        void Init()
+        {
+            using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Main.xaml"))w=(Window)XamlReader.Load(stream);
+            w.Width=Math.Min(w.Width,SystemParameters.WorkArea.Width-12);
+            w.Height=Math.Min(w.Height,SystemParameters.WorkArea.Height-8);
+            if(w.Width<w.MinWidth || w.Height<w.MinHeight){w.MinWidth=800;w.MinHeight=465;w.WindowState=WindowState.Maximized;}
+#if SMOKE
+            e=new Engine(home,Path.Combine(Path.GetDirectoryName(home),"fake-game"));
+#else
+            e=Install.Open(home,preview);
+#endif
+            for(int i=0;i<4;i++){
+                int n=i;Click("Nav"+n,()=>{filter=0;Find<TextBox>("Search").Clear();Page(n);Reload();});
+                Click("Filter"+n,()=>{filter=n;Render();});
+            }
+            T("GamePath").Text=e.Game;B("OpenGame").ToolTip=e.Game;
+            Click("Workshop",()=>SwitchMode(true));
+            Click("ModMode",()=>SwitchMode(false));
+            Click("OpenGame",()=>Explore(e.Game));Click("ShowData",()=>Explore(home));
+            Click("Dismiss",()=>Show("Notice",false));
+            Click("Refresh",Reload);
+            Click("Import",Pick);Click("Pick",Pick);
+            Click("Folder",PickDir);
+            Click("Reset",AllOff);Click("Recover",Recover);
+            C("Profiles").SelectionChanged+=(s,a)=>UpdatePoints();
+            C("Points").SelectionChanged+=(s,a)=>B("Restore").IsEnabled=C("Points").SelectedItem!=null;
+            Click("Backup",Backup);Click("Restore",Restore);
+            Click("Server",()=>Launch(1));Click("Launcher",()=>Launch(2));Click("Play",()=>Launch(3));
+            Find<TextBox>("Search").TextChanged+=(s,a)=>Render();
+            w.PreviewKeyDown+=(s,a)=>{
+                if(busy || EditorBusy)return;
+                if(a.Key==Key.F5){if(editing)Try(studio.RefreshData);else Try(Reload);a.Handled=true;}
+                if(Keyboard.Modifiers==ModifierKeys.Control && (a.Key==Key.D1||a.Key==Key.D2)){
+                    Try(()=>SwitchMode(a.Key==Key.D2));a.Handled=true;
+                }
+            };
+            w.PreviewDragOver+=(s,a)=>{a.Effects=(!busy && !editing && page==0 && a.Data.GetDataPresent(DataFormats.FileDrop))?DragDropEffects.Copy:DragDropEffects.None;a.Handled=true;};
+            w.Drop+=(s,a)=>{
+                if(!busy && !editing && page==0 && a.Data.GetDataPresent(DataFormats.FileDrop))Import((string[])a.Data.GetData(DataFormats.FileDrop));a.Handled=true;
+            };
+            w.Closing+=(s,a)=>{if(busy || (!preview && studio!=null && !studio.CanClose())){a.Cancel=true;return;}starting=false;if(timer!=null)timer.Stop();};
+            Page(0);editing=true;SwitchMode(false);
+            if(!preview){
+                timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(2)};
+                timer.Tick+=(s,a)=>{if(!busy)Status();};timer.Start();
+            }
+        }
+        void Page(int index)
+        {
+            page=index;
+            for(int i=0;i<4;i++)Select(B("Nav"+i),i==page);
+            Show("Imports",page==0); Show("ShowData",page>=2);
+            Show("LibraryPanel",page<2);Show("RecoveryPanel",page==2);Show("LogPanel",page==3);
+            T("TitleText").Text=new[]{"模组库","已归档","还原与存档","操作记录"}[page];
+            Show("Notice",false);
+        }
+        void Select(Button b,bool yes)
+        {
+            b.Background=Color(yes?"#223C34":"Transparent");
+            b.Foreground=Color(yes?"#90E6C2":"#AFBDC1");
+            b.FontWeight=yes?FontWeights.Bold:FontWeights.Normal;
+        }
+        void Reload()
+        {
+            verified=false;
+            try{
+                e.Validate();
+                rows=e.Scan();
+                outside=e.External(rows);
+                if(page==1){
+                    archives=e.Archived();
+                }
+                if(page==2)LoadSaves();
+                if(page==3){
+                    Fs.Guard(e.LogFile);
+                    Find<TextBox>("Logs").Text=File.Exists(e.LogFile)?String.Join("\r\n\r\n",File.ReadLines(e.LogFile).Reverse().Take(250)):
+                        "暂无操作记录。导入、启停、存档和启动操作都会显示在这里。";
+                }
+                verified=true;
+                Show("Notice",false);
+                if(e.Interrupted)Info("有未完成的移动，请进入「还原与存档」回退中断操作。",true);
+                else if(e.TunerInterrupted)Info("工坊写入曾中断。请切换到「修改器 → 历史与还原」恢复，再启动游戏。",true);
+                else if(rows.Any(r=>r.Blocked))Info("模组记录异常，启动已暂停。请先到「还原与存档」点「全部停用」，再核对异常记录。",true);
+                else if(outside.Count>0 && page==0)Info("发现 "+outside.Count+" 个非本管理器安装的项目，仍可能加载。可在「还原与存档」查看。",true);
+                Render();
+            }catch(Exception ex){Info("检查失败，已暂停操作。"+Error(ex),true);if(preview)throw;}
+            Status();
+        }
+        void Status()
+        {
+            var running=e.Running();
+            if(previouslyRunning && running.Length==0 && studio!=null)studio.Invalidate();
+            previouslyRunning=running.Length!=0;
+            SyncModes();
+            bool server=running.Split('、').Contains("Server"),launcher=running.Contains("Launcher"),game=running.Contains("Tarkov");
+            bool idle=running.Length==0;bool ready=verified && !e.Interrupted && !e.TunerInterrupted;bool safe=ready && !rows.Any(r=>r.Blocked);
+            B("Play").IsEnabled=B("Server").IsEnabled=safe && idle && !starting;
+            B("Launcher").IsEnabled=safe && !launcher && !game && !starting && server;
+            B("Folder").IsEnabled=B("Import").IsEnabled=B("Pick").IsEnabled=ready && idle && !starting;
+            string label=!safe?"需要检查":starting?"正在等待服务端就绪":game?"游戏运行中":launcher?"启动器已打开":server?"服务端运行中":idle?"可以启动":"检测到运行中的程序";
+            string note=!safe?"请检查上方提示":starting?"就绪后会自动打开启动器":!idle?"启停模组前请先退出相关程序":"将加载 "+rows.Count(r=>r.Active)+" 个已启用模组";
+            if(DraftCount>0 && safe && idle && !starting)note="修改器有 "+DraftCount+" 项草稿，启动仅加载已写入的设置。";
+            T("Status").Text=label;T("StatusNote").Text=note;
+            Find<System.Windows.Shapes.Ellipse>("Dot").Fill=Color(safe?"#8BE2BD":"#F3C985");
+        }
+        void Render()
+        {
+            T("Subtitle").Text=new[]{"已启用 "+rows.Count(r=>r.Active)+" 个     /     共 "+rows.Count+" 个模组",
+                "归档的模组不会加载，随时可以移回库中。","模组和角色进度可以分开还原。","按时间倒序显示最近 250 条本地记录。"}[page];
+            if(page>=2)return;
+            string query=Find<TextBox>("Search").Text.Trim();
+            Show("Hint",query.Length==0);
+            for(int i=0;i<4;i++)Select(B("Filter"+i),i==filter);
+            var list=Find<StackPanel>("Rows"); list.Children.Clear();
+            string cat=new[]{"全部","服务端","客户端","双端"}[filter];
+            var all=page==0?rows:archives;
+            foreach(var row in all.Where(x=>(filter==0 || x.P.Category==cat) && x.P.Title.IndexOf(query,StringComparison.OrdinalIgnoreCase)>=0))list.Children.Add(Item(row));
+            Show("ListScroll",list.Children.Count!=0);Show("Empty",list.Children.Count==0);
+            bool clear=all.Count==0;
+            T("EmptyTitle").Text=clear?(page==0?"拖入你的第一个模组":"这里还没有归档模组"):"没有匹配的模组";
+            T("EmptyNote").Text=clear?(page==0?"支持 ZIP、文件夹和 DLL。导入后默认停用，启用时才写入游戏目录。":"停用后可将模组移到这里，随时可以取回。"):"试试其他关键词，或切换到「全部」。";
+            Show("Pick",page==0 && clear);
+            Find<ScrollViewer>("ListScroll").ScrollToTop();
+        }
+        Button ActionButton(string text,string style,Action fn)
+        {
+            var b=new Button{Content=text,Margin=new Thickness(8,0,0,0),Height=34,FontSize=13};
+            if(style!=null)b.Style=(Style)w.FindResource(style);
+            b.Click+=(s,a)=>{if(!busy)Try(fn);};DockPanel.SetDock(b,Dock.Right);return b;
+        }
+        Border Item(Row row)
+        {
+            Pack p=row.P;
+            var d=new DockPanel();var box=new Border{Style=(Style)w.FindResource("Card"),Child=d,Padding=new Thickness(16,13,14,13),Margin=new Thickness(0,0,6,9)};
+            if(row.Blocked){
+                if(page==0)d.Children.Add(ActionButton("隔离记录","Quiet",()=>{
+                    if(Confirm("将异常记录和仍在库内的文件移到工具的 Quarantine 目录。不会移动或删除游戏内的文件，未识别的模组仍可能加载。请先用「全部停用」撤回可识别的部分。\n\n确认隔离这条记录吗？","隔离异常记录"))
+                        Work("正在隔离记录",()=>e.Isolate(p.Id),"已隔离异常记录，请检查「还原与存档」列出的未接管项目。");
+                }));
+            }else if(page==1)d.Children.Add(ActionButton("移回模组库",null,()=>Work("移回模组库",()=>e.Retire(p.Id,false),"已移回模组库，仍为停用状态。")));
+            else{
+                if(!row.Active && !row.Blocked)d.Children.Add(ActionButton("归档","Quiet",()=>Work("正在归档",()=>e.Retire(p.Id,true),"已归档，可在「已归档」中移回。")));
+                var action=ActionButton(row.Active?"停用":"启用",row.Active?null:"Primary",()=>Toggle(row));action.IsEnabled=!row.Blocked && row.Problem==null;
+                d.Children.Add(action);
+            }
+            d.Children.Add(ActionButton("详情","Quiet",()=>Details(row)));
+            var mark=new Border{Background=Color(p.Category=="客户端"?"#253744":p.Category=="服务端"?"#233D34":"#393348"),
+                CornerRadius=new CornerRadius(6),Padding=new Thickness(9,4,9,4),Margin=new Thickness(0,0,15,0),VerticalAlignment=VerticalAlignment.Center,Width=62,
+                Child=new TextBlock{Text=p.Category,FontSize=13,TextAlignment=TextAlignment.Center,Foreground=Color(p.Category=="客户端"?"#A7D4F0":p.Category=="服务端"?"#8BE2BD":"#D8C4F8")}};
+            DockPanel.SetDock(mark,Dock.Left);d.Children.Add(mark);
+            var desc=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
+            desc.Children.Add(new TextBlock{Text=p.Title,ToolTip=p.Title,FontSize=15,FontWeight=FontWeights.Bold,TextTrimming=TextTrimming.CharacterEllipsis});
+            var line=new TextBlock{FontSize=12,Foreground=Color("#9FADB3"),Margin=new Thickness(0,6,0,0),TextTrimming=TextTrimming.CharacterEllipsis};
+            line.Inlines.Add(new System.Windows.Documents.Run(row.Blocked?"需检查":page==1?"已归档":row.State){Foreground=Color(row.Problem!=null?"#F4CE8C":row.Active?"#8BE2BD":"#A4B6BC")});
+            line.Inlines.Add("     ·     "+p.Count+" 个文件     ·     "+Engine.Bytes(p.Size));desc.Children.Add(line);
+            d.Children.Add(desc);return box;
+        }
+        string Locations(Pack p){return String.Join("\n",p.Parts.Take(12).Select(u=>"  "+Engine.Areas[u.Area]+"\\"+u.Name))+(p.Parts.Count>12?"\n  … 共 "+p.Parts.Count+" 个位置":"");}
+        void Details(Row row)
+        {
+            var p=row.P;MessageBox.Show(w,p.Title+"\n"+p.Category+"    /    "+p.Count+" 个文件    /    "+Engine.Bytes(p.Size)+"\n导入于 "+p.Added+
+                "\n\n加载位置\n"+Locations(p)+(row.Problem==null?"":"\n\n"+row.Problem)+"\n\n"+Path.Combine(page==1?e.Archive:e.Library,p.Id),
+                "模组详情",MessageBoxButton.OK,MessageBoxImage.Information);
+        }
+        void Busy(bool yes,string caption="")
+        {
+            busy=yes;Show("Busy",yes);T("BusyCaption").Text=caption;
+            foreach(UIElement c in Find<Grid>("Screen").Children)if(c!=Find<Border>("Busy"))c.IsEnabled=!yes;
+        }
+        async void Work(string caption,Action task,string result,Func<string> report=null,bool changedProfile=false)
+        {
+            if(busy)return;Busy(true,caption);
+            Exception failure=null;
+            try{await Task.Run(task);}catch(Exception ex){failure=ex;}
+            finally{Busy(false);}
+            if(failure==null && changedProfile && studio!=null)studio.Invalidate();
+            Reload();
+            if(failure!=null)Alert(failure.Message);
+            else if(report!=null)Alert(report());
+            else if(verified && !e.Interrupted && !rows.Any(r=>r.Blocked))Info(result);
+        }
+        void Toggle(Row r)
+        {
+            var p=r.P;
+            if(!r.Active && !Confirm("启用「"+p.Title+"」后，SPT 会在下次启动时加载它。\n\n"+Locations(p)+
+             "\n\n请仅启用来源可信、适配 SPT 5.0 的模组。模组可以改动存档和其他文件，建议先在「还原与存档」手动备份角色。\n\n确认启用？","启用模组"))return;
+            Work("正在移动模组",()=>e.Change(new[]{p.Id},!r.Active),r.Active?"已移回模组库。":"已启用，下次启动 SPT 时加载。");
+        }
+        void AllOff()
+        {
+            e.Ready();var list=e.Scan();var ids=list.Where(x=>x.Active).Select(x=>x.P.Id).ToList();
+            if(list.Any(x=>x.Blocked)){
+                if(Confirm("有模组记录异常。是否只撤回能确认归属的项目？无法确认的文件会保留，详情可在操作记录中查看。","应急撤回")){
+                    string report=null;
+                    Work("正在逐项核对",()=>report=e.Emergency(),"已结束应急撤回。",()=>report);
+                }
+                return;
+            }
+            if(!ids.Any()){Info("当前没有可停用的模组。");return;}
+            if(Confirm("将 "+ids.Count+" 个已启用模组移回管理器。存档、内置组件、外部模组及其余文件保持当前状态。\n\n要继续吗？","全部停用"))
+                Work("正在移回模组库",()=>e.Change(ids,false),"已将所有可停用模组移回库中，存档保持不变。");
+        }
+        void Recover()
+        {
+            if(Confirm("将上次未完成的模组操作退回到开始前的状态。遇到同名文件会停止，禁止覆盖。\n\n要继续吗？","回退中断操作"))
+                Work("正在回退",e.Recover,"已回退上次未完成的操作。");
+        }
+        void Pick()
+        {
+            var d=new Dialog{Title="导入 SPT 模组",Multiselect=true,Filter="模组文件 (*.zip, *.dll)|*.zip;*.dll|ZIP 压缩包|*.zip|插件 DLL|*.dll"};
+            if(d.ShowDialog(w)==true)Import(d.FileNames);
+        }
+        void PickDir()
+        {
+            using(var d=new Forms.FolderBrowserDialog{Description="选择解压后的模组目录",ShowNewFolderButton=false})
+                if(d.ShowDialog()==Forms.DialogResult.OK)Import(new[]{d.SelectedPath});
+        }
+        string ChooseTarget(string name)
+        {
+            var prompt=new Window{Title="确认模组类型",Width=485,SizeToContent=SizeToContent.Height,Background=w.Background,
+                Foreground=w.Foreground,Owner=w,WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize,
+                FontFamily=w.FontFamily,FontSize=14,ShowInTaskbar=false};
+            var content=new StackPanel{Margin=new Thickness(22)};prompt.Content=content;
+            content.Children.Add(new TextBlock{Text=name,FontWeight=FontWeights.Bold,FontSize=16,TextTrimming=TextTrimming.CharacterEllipsis});
+            content.Children.Add(new TextBlock{Text="没有检测到标准目录。请按作者说明选择安装位置。",Style=(Style)w.FindResource("Note"),Margin=new Thickness(0,7,0,12)});
+            string answer=null;
+            foreach(string value in new[]{"client","server","skip"}){
+                var b=new Button{Content=value=="client"?@"客户端       BepInEx\plugins":value=="server"?@"服务端       SPT_Runtime\user\mods":"跳过此模组",
+                    Style=(Style)w.FindResource(typeof(Button)),Margin=new Thickness(0,7,0,0),Height=42,IsCancel=value=="skip"};
+                b.Click+=(s,a)=>{answer=value=="skip"?null:value;prompt.Close();};content.Children.Add(b);
+            }
+            prompt.ShowDialog();return answer;
+        }
+        async void Import(string[] paths)
+        {
+            if(busy || paths.Length==0)return;
+            int loaded=0;var errors=new List<string>();
+            Busy(true,"正在检查模组");
+            try{
+                foreach(string path in paths){
+                    T("BusyCaption").Text="正在导入   "+(loaded+errors.Count+1)+" / "+paths.Length;
+                    try{
+                        string side=null;
+                        try{await Task.Run(()=>e.Import(path));}
+                        catch(ChooseSide){
+                            side=ChooseTarget(Path.GetFileName(path));
+                            if(side==null)continue;
+                        }
+                        if(side!=null)await Task.Run(()=>e.Import(path,side));
+                        loaded++;
+                    }catch(Exception ex){errors.Add(Path.GetFileName(path)+"\n"+ex.Message);}
+                }
+            }finally{Busy(false);}
+            filter=0;Find<TextBox>("Search").Clear();Reload();
+            if(loaded>0)Info("已导入 "+loaded+" 个模组，当前为停用状态。首次启用前建议手动备份存档。");
+            if(errors.Count>0)Alert(String.Join("\n\n",errors.Take(6)));
+        }
+        void LoadSaves()
+        {
+            Show("InterruptedBox",e.Interrupted);
+            int enabled=rows.Count(r=>r.Active);
+            T("ResetTitle").Text="还原模组状态    ·    已启用 "+enabled+" 个";
+            B("Reset").IsEnabled=(enabled>0 || rows.Any(r=>r.Blocked)) && !e.Interrupted && !e.TunerInterrupted;
+            T("Other").Text=outside.Count==0?"未发现其他手动安装的模组。":"未接管的项目仍可被加载\n"+String.Join("\n",outside);
+            var prev=PlayerId();
+            points=e.Points();
+            var names=e.Profiles().Union(points.Select(p=>p.File),Fs.CI).ToList();
+            C("Profiles").ItemsSource=names.Select(x=>new PlayerFile{File=x,Display=PlayerName(x)}).ToList();
+            if(names.Count>0)C("Profiles").SelectedIndex=Math.Max(names.IndexOf(prev),0);
+            UpdatePoints();
+        }
+        void UpdatePoints()
+        {
+            string name=PlayerId();
+            var list=points.Where(p=>Fs.CI.Equals(p.File,name)).ToList();
+            C("Points").ItemsSource=list;
+            if(list.Count>0)C("Points").SelectedIndex=0;
+            B("Backup").IsEnabled=!e.Interrupted && !e.TunerInterrupted && name!=null && File.Exists(Path.Combine(e.ProfileDir,name)) && !e.Interrupted;
+            B("Restore").IsEnabled=list.Count>0 && !e.Interrupted && !e.TunerInterrupted;
+            T("SaveNote").Text=(e.InvalidPoints>0?"已跳过 "+e.InvalidPoints+" 个异常还原点。":"")+(name==null?"未找到角色文件。":list.Count==0?"还没有手动备份。":"还原时会先保留当前进度。备份保存在管理器的 Saves 文件夹内。");
+        }
+        void Backup()
+        {
+            string name=PlayerId();
+            Work("正在校验存档",()=>e.Backup(name,"手动备份"),"此角色已有经校验的备份。相同内容只保留一份。");
+        }
+        void Restore()
+        {
+            var p=(SavePoint)C("Points").SelectedItem;
+            if(Confirm("将该角色还原到 "+p.When+" 的备份。\n\n"+PlayerName(p.File)+"\n\n如果当前存档存在，会先保留当前进度。其他角色不受影响。确认还原？","还原角色存档"))
+                Work("正在还原存档",()=>e.RestoreSave(p.Id),"已还原选中的存档。",null,true);
+        }
+        string ServerLog()
+        {
+            var logs=Fs.Safe(e.Runtime,@"user\logs\spt");Fs.Guard(logs);
+            return Fs.Safe(logs,"spt"+DateTime.Now.ToString("yyyyMMdd",System.Globalization.CultureInfo.InvariantCulture)+".log");
+        }
+        bool Started(string path,long offset)
+        {
+            Fs.Guard(path);
+            if(!File.Exists(path))return false;
+            using(var s=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
+                if(s.Length==offset)return false;
+                s.Position=Math.Max(s.Length>offset?offset:0,s.Length-131072);
+                using(var r=new StreamReader(s,Encoding.UTF8,true)){
+                    string line;
+                    while((line=r.ReadLine())!=null)
+                        if(line.Contains("SPTStartupHostedService") && line.IndexOf("webserver",StringComparison.OrdinalIgnoreCase)>=0 && line.Contains("://"))return true;
+                }
+            }
+            return false;
+        }
+        bool LocalServer()
+        {
+            foreach(var p in Process.GetProcessesByName("Server"))using(p){
+                try{if(Fs.CI.Equals(p.MainModule.FileName,Path.Combine(e.Runtime,"Server.exe")))return true;}catch{}
+            }
+            return false;
+        }
+        Process RunFile(string name)
+        {
+            var exe=Fs.Safe(e.Runtime,name);Fs.Guard(exe);
+            return Process.Start(new ProcessStartInfo(exe){UseShellExecute=false,WorkingDirectory=e.Runtime});
+        }
+        void CheckLaunchPath()
+        {
+            string file=Fs.Safe(e.Runtime,@"user\Launcher\LauncherSettings.json");Fs.Guard(file);
+            if(!Fs.Exists(file))return;
+            var s=Fs.Read<Dictionary<string,object>>(file);
+            object enabled,game;
+            if(s!=null && s.TryGetValue("EnableGamePath",out enabled) && enabled is bool && (bool)enabled &&
+                s.TryGetValue("GamePath",out game) && !String.IsNullOrWhiteSpace(game as string)){
+                var selected=(string)game;
+                if(!Path.IsPathRooted(selected))selected=Path.Combine(e.Runtime,selected);
+                Fs.Check(Fs.CI.Equals(Path.GetFullPath(selected).TrimEnd('\\'),e.Game),
+                    "SPT 启动器启用了其他游戏路径。请先在原启动器设置中将游戏目录改为 "+e.Game+"，或关闭自定义路径。");
+            }
+        }
+        void OpenLauncher()
+        {
+            e.Validate();e.CheckWorkshop();CheckLaunchPath();
+            Fs.Check(!e.Interrupted && LocalServer() && e.Running()=="Server","请先确认本目录的服务端正在运行，且没有其他游戏或启动器进程。");
+            using(var p=RunFile("Launcher.exe")){e.Log("打开 SPT 启动器");}
+        }
+        async void Launch(int mode)
+        {
+            if(busy || editing || EditorBusy || starting || preview)return;
+            if(mode!=2 && DraftCount>0 && !Confirm("修改器还有 "+DraftCount+" 项未应用。继续启动会沿用已写入的设置，未提交的草稿仍会保留。\n\n继续启动吗？","修改尚未应用"))return;
+            try{
+                e.Validate();e.CheckWorkshop();if(mode!=1)CheckLaunchPath();Fs.Check(!e.Interrupted && !e.Scan().Any(x=>x.Blocked),"有未完成的操作或异常模组，请先处理。");
+                if(mode==2){OpenLauncher();return;}
+                e.Idle();
+                string log=ServerLog();Fs.Guard(log);
+                long before=File.Exists(log)?new FileInfo(log).Length:0;
+                using(var p=RunFile("Server.exe")){
+                    e.Log("启动 SPT 服务端");
+                    if(mode==1)return;
+                    starting=true;Status();
+                    for(int i=0;i<120 && starting;i++){
+                        await Task.Delay(1000);
+                        if(!starting)return;
+                        if(p.HasExited)throw new IOException("服务端已退出，请查看服务端日志。");
+                        string active=ServerLog();
+                        if(Started(active,active==log?before:0)){OpenLauncher();return;}
+                    }
+                    Info("未读到新的服务就绪记录。确认服务端已启动后，可点击「打开启动器」。",true);
+                }
+            }catch(Exception ex){Alert(ex.Message);}
+            finally{starting=false;Status();}
+        }
+        void Verify()
+        {
+            e.Validate();Fs.Check(verified,"版本检查失败");
+            Frame("library");
+            Page(2);Reload();Frame("recovery");
+            Page(3);Reload();Frame("history");
+            Page(1);Reload();Frame("archive");
+            Page(0);Reload();
+            if(!rows.Any()){
+                foreach(string n in new[]{"服务端示例","客户端示例","双端示例"}){
+                    var pack=new Pack{Title=n,Size=250000,Count=2};
+                    if(n!="客户端示例")pack.Parts.Add(new Unit{Area="server"});
+                    if(n!="服务端示例")pack.Parts.Add(new Unit{Area="client"});
+                    rows.Add(new Row{P=pack,Active=n=="服务端示例"});
+                }
+                Render();Status();Frame("sample");
+            }
+            var owner=w;
+            B("Workshop").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Fs.Check(editing && studio!=null && Find<Grid>("EditorPanel").Visibility==Visibility.Visible,"切换到修改器失败");
+            studio.Verify(Frame);
+            int staged=DraftCount;
+            Fs.Check(staged>0,"未能建立测试草稿");
+            B("ModMode").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Fs.Check(!editing && DraftCount==staged && Find<Grid>("ManagerPanel").Visibility==Visibility.Visible,"返回模组页时丢失草稿");
+            B("Workshop").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Fs.Check(editing && DraftCount==staged && Object.ReferenceEquals(owner,w),"编辑器未保留");
+            OpenSaves(studio.SelectedUser);
+            Fs.Check(page==2 && !editing && DraftCount==staged,"同窗口还原页跳转失败");
+            if(!String.IsNullOrEmpty(studio.SelectedUser))Fs.Check(Fs.CI.Equals(PlayerId(),studio.SelectedUser),"选中角色不一致");
+            File.WriteAllText(Path.Combine(home,@"checks\ui.txt"),"PASS 5.0.0 / 48982. One shared window, retained draft, editor preview, player-matched recovery page, manager and archive views.");
+        }
+        void Frame(string name)
+        {
+            var grid=Find<Grid>("Screen");int width=1110,height=620;
+            grid.Measure(new Size(width,height));grid.Arrange(new Rect(0,0,width,height));grid.UpdateLayout();
+            var image=new RenderTargetBitmap(width,height,96,96,PixelFormats.Pbgra32);
+            var v=new DrawingVisual();using(var c=v.RenderOpen()){c.DrawRectangle(w.Background,null,new Rect(0,0,width,height));}
+            image.Render(v);image.Render(grid);
+            var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(image));
+            using(var fs=File.Create(Path.Combine(home,@"checks\"+name+".png")))png.Save(fs);
+        }
+    }
+}

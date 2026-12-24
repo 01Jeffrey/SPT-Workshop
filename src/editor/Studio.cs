@@ -1,0 +1,652 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Markup;
+using System.Windows.Input;
+using Microsoft.Win32;
+namespace Harbor
+{
+#pragma warning disable 0649
+ public class ProfileOption{ public string Key{get;set;} public string Value{get;set;} public override string ToString(){return Value;} }
+ public class Field{
+    public string id,title,page,group,value,kind,tag,note,source,tpl,icon;
+    public string[] options;
+    public double min,max;
+ }
+ public class Item {public string id,name,cat,reason,note,keyword,icon,uid,pos;public int w,h,stack,children,qty;}
+ public class Order {public string id; public int qty;public bool fir;}
+ public class Diff {public string name,old,@new,file;}
+ public class Entry {public string side,when,info;public int files,count;}
+ public class Data {
+    public bool pending,character; public int count,stacks,mailed,removed;
+    public string fp,who,stash,digest,error,warning;
+    public Dictionary<string,string> users;
+    public Dictionary<string,Dictionary<string,string>> presets;
+    public Field[] fields; public Item[] catalog,stock; public Diff[] changes; public Entry[] history;
+ }
+#pragma warning restore 0649
+ internal partial class Studio
+ {
+    static readonly string home=AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'), baseDir=home+@"\Tuner", python=baseDir+@"\runtime\python.exe";
+    const string mint="#F3BD71", secondary="#9DADB2",white="#E6EDEF";
+    const int pageSize=32;
+    Window w; UserControl view; StackPanel navigation; Engine engine;Data d;
+    Action<string> openSaves;
+    Action stateChanged;
+    public bool Working {get{return busy;}}
+    public int PendingCount {get{return Count+(UnattachedLetter?1:0);}}
+    public string SelectedUser {get{return d==null?null:d.who;}}
+    bool stale;
+    public bool CanClose(){return !busy && Abandon();}
+    public void Invalidate(){stale=true;}
+    public void Activate(){
+        if(check || busy)return;
+        if(d==null || engine.TunerInterrupted!=d.pending){Load(CurrentProfile());return;}
+        if(stale){
+            if(PendingCount==0)Load(CurrentProfile());
+            else Info("游戏或存档状态有变化，草稿已保留。请核对数据，写入前会重新校验。");
+        }
+    }
+    string CurrentProfile(){
+        var id=SelectedUser;
+        return !String.IsNullOrEmpty(id) && File.Exists(Path.Combine(engine.ProfileDir,id))?id:"";
+    }
+    public void RefreshData(){if(!busy && Abandon())Load(CurrentProfile());}
+    bool busy,suppressed,only,check;
+    Dictionary<string,string> draft=new Dictionary<string,string>();
+    List<Order> cart=new List<Order>(),mailCart=new List<Order>();
+    List<string> remove=new List<string>();
+    const string defaultText="上次撤离得很漂亮。这箱补给归你了，记得活着回来。";
+    string mailText=defaultText;int mailHours=48;
+    Dictionary<string,Button> menu=new Dictionary<string,Button>();
+    Dictionary<string,Field> fields=new Dictionary<string,Field>();
+    string page="快捷方案";int current,total;
+    JavaScriptSerializer Json(){return new JavaScriptSerializer{MaxJsonLength=16000000,RecursionLimit=128};}
+    static Brush Col(string s){return (Brush)new BrushConverter().ConvertFromString(s);}
+    T F<T>(string n)where T:FrameworkElement{return (T)view.FindName(n);}
+    Button B(string n){return F<Button>(n);}
+    TextBlock L(string n){return F<TextBlock>(n);}
+    ComboBox Groups {get{return F<ComboBox>("Groups");}}
+    ComboBox Users {get{return F<ComboBox>("Users");}}
+    TextBox Search {get{return F<TextBox>("Search");}}
+    StackPanel Body {get{return F<StackPanel>("Body");}}
+    void V(string n,bool yes){F<FrameworkElement>(n).Visibility=yes?Visibility.Visible:Visibility.Collapsed;}
+    void Info(string message){L("Info").Text=message;V("Banner",!String.IsNullOrEmpty(message));}
+    void Fail(Exception ex){if(check)throw ex;MessageBox.Show(w,ex.Message,"SPT 自定义工坊",MessageBoxButton.OK,MessageBoxImage.Warning);}
+    bool Ask(string msg){return MessageBox.Show(w,msg,"SPT 自定义工坊",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)==MessageBoxResult.Yes;}
+    void Run(Action a){if(!busy)try{a();}catch(Exception ex){Fail(ex);}}
+    void Wire(string n,Action a){B(n).Click+=(s,e)=>Run(a);}
+    Style StyleOf(string n){return (Style)view.FindResource(n);}
+    Button Btn(string text,Action a,string style="Quiet"){
+        var b=new Button{Content=text,Height=32,FontSize=13};
+        if(style!=null)b.Style=StyleOf(style);
+        if(a!=null)b.Click+=(s,e)=>Run(a);return b;
+    }
+    TextBlock Txt(string t,double size=13,string color=white,bool bold=false){
+        return new TextBlock{Text=t,FontSize=size,Foreground=Col(color),FontWeight=bold?FontWeights.Bold:FontWeights.Normal,TextTrimming=TextTrimming.CharacterEllipsis,VerticalAlignment=VerticalAlignment.Center,ToolTip=t};
+    }
+    Border Card(UIElement child,double pad=13){
+        return new Border{Child=child,Background=Col("#192225"),CornerRadius=new CornerRadius(8),Padding=new Thickness(pad,10,pad,10),Margin=new Thickness(0,0,0,7),BorderBrush=Col("#293539"),BorderThickness=new Thickness(1)};
+    }
+    void AddHelp(string msg){
+        var t=Txt(msg,13,secondary);t.TextWrapping=TextWrapping.Wrap;t.LineHeight=22;t.Margin=new Thickness(0,1,0,12);Body.Children.Add(t);
+    }
+    void Head(string msg){
+        var t=Txt(msg,13,mint,true);t.Margin=new Thickness(0,7,0,9);Body.Children.Add(t);
+    }
+    void Right(DockPanel host,FrameworkElement c,double width=0){
+        if(width>0)c.Width=width;c.Margin=new Thickness(10,0,0,0);DockPanel.SetDock(c,Dock.Right);host.Children.Add(c);
+    }
+    StackPanel Label(string title,string sub){
+        var box=new StackPanel{VerticalAlignment=VerticalAlignment.Center};box.Children.Add(Txt(title,14,white,true));
+        if(!String.IsNullOrEmpty(sub)){var note=Txt(sub,12,secondary);note.Margin=new Thickness(0,4,0,0);box.Children.Add(note);}
+        return box;
+    }
+    int Count {get{return draft.Count+cart.Count+mailCart.Count+remove.Count;}}
+    bool UnattachedLetter {get{return mailCart.Count==0 && (mailText!=defaultText || mailHours!=48);}}
+    bool Abandon(){return PendingCount==0 || Ask("丢弃未写入的修改、仓库操作以及邮件草稿吗？");}
+    void Wait(bool v,string msg=""){busy=v;V("Cover",v);L("Activity").Text=msg;F<Grid>("Main").IsEnabled=!v;navigation.IsEnabled=!v;stateChanged();}
+    void Status(){
+        stateChanged();
+        bool ok=d!=null && !d.pending;
+        B("Clear").IsEnabled=ok && PendingCount>0;
+        B("Preview").IsEnabled=ok && Count>0;
+        if(ok && UnattachedLetter){
+            L("Status").Text=Count==0?"邮件正文已暂存":Count+" 项待应用  ·  另有邮件草稿";
+            L("Help").Text="尚未添加附件，邮件不会发送。请添加附件或重置邮件。";
+            return;
+        }
+        L("Status").Text=!ok?"等待检查":Count==0?"未修改  ·  只读浏览":Count+" 项待应用  ·  尚未写入";
+        L("Help").Text=!ok?"请先检查文件或恢复中断操作":Count==0?"确认预览后才会写入游戏文件":"设置 "+draft.Count+"    ·    添入 "+cart.Count+"    ·    移除 "+remove.Count+"    ·    邮件附件 "+mailCart.Count+" 组";
+    }
+    Data Call(object query,bool write=false,string backup=null,bool recovery=false){
+        Fs.Check(!check || !write,"检查模式禁止写入。");
+        if(write){
+            // The application owns the manager mutex for the entire lifetime of this shared window.
+            if(recovery){
+                engine.Idle();Fs.Check(!engine.Interrupted,"请先到模组管理页，回退中断的模组操作。");
+            }else engine.Ready();
+            if(backup!=null)engine.Backup(backup,"工坊修改前");
+        }
+        return Python(query);
+    }
+    Data Python(object payload){
+        engine.Validate();Fs.Guard(python);Fs.Guard(baseDir+@"\src\studio.py");
+        var bound=Fs.Read<BindingInfo>(Path.Combine(home,"game.json"));
+        Fs.Check(bound!=null && Fs.CI.Equals(Path.GetFullPath(bound.game).TrimEnd('\\'),engine.Game) && (bound.identity==null || bound.identity==engine.InstallKey),
+            "游戏绑定路径已改变，请关闭并重新打开工具。");
+        var pinfo=new ProcessStartInfo(python,"-I -X utf8 -B \""+baseDir+@"\src\studio.py"+'"'){
+            WorkingDirectory=baseDir,UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,
+            RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8};
+        pinfo.EnvironmentVariables["SPT_WORKSHOP_GAME"]=engine.Game;
+        pinfo.EnvironmentVariables["SPT_WORKSHOP_KEY"]=engine.InstallKey;
+        using(var p=Process.Start(pinfo)){
+            var output=p.StandardOutput.ReadToEndAsync();var err=p.StandardError.ReadToEndAsync();
+            byte[] bytes=new UTF8Encoding(false).GetBytes(Json().Serialize(payload));
+            p.StandardInput.BaseStream.Write(bytes,0,bytes.Length);p.StandardInput.Close();
+            p.WaitForExit();
+            Fs.Check(p.ExitCode==0 && !String.IsNullOrWhiteSpace(output.Result),"无法加载本地编辑模块。\n"+err.Result);
+            var data=Json().Deserialize<Data>(output.Result);
+            Fs.Check(String.IsNullOrEmpty(data.error),data.error);return data;
+        }
+    }
+    public void Attach(Window owner,Engine shared,Grid host,StackPanel nav,bool preview,Action<string> goToSaves,Action changed){
+        w=owner;engine=shared;check=preview;openSaves=goToSaves;stateChanged=changed;navigation=nav;
+        using(var s=Assembly.GetExecutingAssembly().GetManifestResourceStream("Studio.xaml"))view=(UserControl)XamlReader.Load(s);
+        host.Children.Add(view);
+        string[] sections={"快捷方案","角色属性","技能专精","商人关系","仓库管理","物品目录","仓库移除","物资邮件","战局规则","地图与物资","AI 与首领","死亡与保险","交易与市场","藏身处任务","体能与成长","时间与天气","历史与还原"};
+        string[] glyphs={"\uE734","\uE77B","\uE9D2","\uE716","\uE7B8","\uE710","\uE74D","\uE715","\uE713","\uE707","\uE7C8","\uE73E","\uE7BF","\uE80F","\uE95E","\uE823","\uE81C"};
+        for(int i=0;i<sections.Length;i++){
+            string n=sections[i];
+            if(i==1||i==8||i==16)nav.Children.Add(new Border{Height=1,Background=Col("#303A3D"),Margin=new Thickness(13,4,13,4)});
+            var b=Btn("",()=>Page(n),"Nav");b.Height=29;b.Margin=new Thickness(0,0,0,1);
+            var box=new StackPanel{Orientation=Orientation.Horizontal};
+            box.Children.Add(new TextBlock{Text=glyphs[i],Style=StyleOf("Ic"),FontSize=14});
+            box.Children.Add(new TextBlock{Text=n,FontSize=13});b.Content=box;
+            menu[n]=b;nav.Children.Add(b);
+        }
+        Wire("CloseInfo",()=>Info(""));Wire("Reload",RefreshData);
+        Wire("Preview",Preview);Wire("Clear",()=>{if(Abandon()){ResetOrders();Page(page);}});
+        Wire("Only",()=>{only=!only;current=0;Render();});
+        Wire("Prev",()=>{if(current>0){current--;Render();}});
+        Wire("Next",()=>{if((current+1)*pageSize<total){current++;Render();}});
+        Wire("Batch",Batch);Wire("Pictures",SwitchPictures);
+        F<ScrollViewer>("Scroll").ScrollChanged+=(s,e)=>{foreach(var action in visiblePictures.ToArray())action();};
+        Users.SelectionChanged+=(s,e)=>{
+            if(suppressed||busy||d==null||Users.SelectedValue==null)return;
+            var name=(string)Users.SelectedValue;if(d.who==name)return;
+            if(Abandon())Load(name);else{suppressed=true;Users.SelectedValue=d.who;suppressed=false;}
+        };
+        Search.TextChanged+=(s,e)=>{if(!suppressed&&!busy){current=0;Render();}};
+        Groups.SelectionChanged+=(s,e)=>{if(!suppressed&&!busy){current=0;Render();}};
+        w.PreviewKeyDown+=(s,e)=>{if(e.Key==Key.F && Keyboard.Modifiers==ModifierKeys.Control && Search.IsVisible){Search.Focus();Search.SelectAll();e.Handled=true;}};
+        Status();
+    }
+    async void Load(string who,string message=""){
+        Wait(true,"正在读取本地规则与仓库");
+        try{
+            var data=await Task.Run(()=>Call(new{cmd="load",who}));Set(data);if(message!="")Info(message);
+        }catch(Exception ex){if(d!=null){suppressed=true;Users.SelectedValue=d.who;suppressed=false;}Fail(ex);}
+        finally{Wait(false);}
+    }
+    void Set(Data data){
+        stale=false;d=data;ResetOrders();fields=(d.fields??new Field[0]).ToDictionary(x=>x.id);
+        suppressed=true;Users.ItemsSource=d.users==null?null:d.users.Select(x=>new ProfileOption{Key=x.Key,Value=x.Value}).ToList();Users.SelectedValue=d.who;suppressed=false;
+        if(d.pending)page="历史与还原";
+        Page(page);Status();if(!String.IsNullOrEmpty(d.warning))Info(d.warning);
+    }
+    string[] Tags(){return fields.Values.Where(f=>f.page==page&&!String.IsNullOrEmpty(f.tag)).Select(f=>f.tag).Distinct().ToArray();}
+    void Page(string n){
+        if(d==null)return;
+        if(d.pending)n="历史与还原";
+        page=n;current=0;only=false;Info("");
+        foreach(var kv in menu){
+            kv.Value.Foreground=Col(kv.Key==n?mint:"#BAC5C8");kv.Value.Background=Col(kv.Key==n?"#3D3326":"Transparent");
+            kv.Value.FontWeight=kv.Key==n?FontWeights.Bold:FontWeights.Normal;
+        }
+        L("Heading").Text=n;
+        bool items=n=="物品目录"||n=="物资邮件"||n=="仓库移除",special=n=="快捷方案"||n=="历史与还原";
+        V("Filter",!special);
+        V("Batch",!items && Tags().Length>0);V("Only",!items||n=="仓库移除");V("Pictures",items||n=="仓库管理");
+        L("Placeholder").Text=items?"搜索物品名、简称或模板 ID":"搜索名称、说明或字段";
+        if(!special){
+            suppressed=true;Search.Clear();
+            IEnumerable<string> categories=items?(n=="仓库移除"?d.stock:d.catalog).Select(x=>x.cat):fields.Values.Where(x=>x.page==n).Select(x=>x.group);
+            Groups.ItemsSource=new[]{"全部分类"}.Concat(categories.Distinct()).ToList();Groups.SelectedIndex=0;
+            suppressed=false;
+        }
+        Render();
+    }
+    bool Matches(string group,string data){
+        string q=Search.Text.Trim();
+        return (Groups.SelectedIndex<=0||group==(string)Groups.SelectedItem)&&data.IndexOf(q,StringComparison.OrdinalIgnoreCase)>=0;
+    }
+    List<Field> Filtered(){
+        return d.fields.Where(f=>f.page==page && (!only||draft.ContainsKey(f.id)) && Matches(f.group,f.title+" "+f.note+" "+f.group+" "+f.source)).ToList();
+    }
+    void Render(){
+        if(d==null)return;
+        visiblePictures.Clear();B("Pictures").Content=onlinePictures?"关闭联网图":"开启实物图";
+        Body.Children.Clear();total=0;V("Pager",false);
+        V("Placeholder",Search.Text.Length==0);F<ScrollViewer>("Scroll").ScrollToTop();
+        B("Only").Foreground=Col(only?mint:secondary);
+        if(page=="快捷方案")Presets();
+        else if(page=="历史与还原")History();
+        else if(page=="物品目录"||page=="物资邮件")Catalog();
+        else if(page=="仓库移除")Removals();
+        else{
+            var rows=Filtered();total=rows.Count;
+            L("Intro").Text=page=="仓库管理"?d.stash:total+" 项设置    ·    可按名称和配置字段搜索    ·    右侧箭头可重置单项";
+            if(current*pageSize>=total)current=0;
+            string last=null;
+            foreach(var f in rows.Skip(current*pageSize).Take(pageSize)){
+                if(last!=f.group){Head(f.group);last=f.group;}
+                Row(f);
+            }
+            if(total==0)AddHelp("没有符合当前筛选条件的项目。");
+        }
+        V("Pager",total>pageSize);
+        L("Index").Text=(current+1)+"   /   "+Math.Max(1,(total+pageSize-1)/pageSize);
+        B("Prev").IsEnabled=current>0;B("Next").IsEnabled=(current+1)*pageSize<total;
+        Status();
+    }
+    void Change(string id,string val){
+        var f=fields[id];
+        if(val==f.value)draft.Remove(id);else draft[id]=val;
+        Status();
+    }
+    void Row(Field f){
+        var row=new DockPanel();var outer=Card(row);
+        string val=draft.ContainsKey(f.id)?draft[f.id]:f.value;
+        var reset=Btn("\uE7A7",()=>{draft.Remove(f.id);double y=F<ScrollViewer>("Scroll").VerticalOffset;Render();F<ScrollViewer>("Scroll").ScrollToVerticalOffset(y);});
+        reset.FontFamily=new FontFamily("Segoe MDL2 Assets");reset.ToolTip="还原为 "+f.value;reset.MinWidth=30;reset.Padding=new Thickness(4,0,4,0);Right(row,reset,32);
+        Action mark=()=>{bool on=draft.ContainsKey(f.id);outer.BorderBrush=Col(on?"#B38851":"#2A3639");reset.Foreground=Col(on?mint:secondary);reset.IsEnabled=on;};
+        if(f.kind=="bool"){
+            var b=Btn(val,null);Action style=()=>{bool on=(string)b.Content=="开启";b.Foreground=Col(on?"#86E1BA":secondary);b.Background=Col(on?"#203D35":"#283236");};
+            b.Click+=(o,e)=>{b.Content=(string)b.Content=="开启"?"关闭":"开启";Change(f.id,(string)b.Content);style();mark();};style();Right(row,b,100);
+        }else if(f.kind=="enum"){
+            var cb=new ComboBox{ItemsSource=f.options,SelectedItem=val};
+            cb.SelectionChanged+=(o,e)=>{if(cb.SelectedItem!=null){Change(f.id,(string)cb.SelectedItem);mark();}};Right(row,cb,150);
+        }else{
+            var tb=new TextBox{Text=val,TextAlignment=TextAlignment.Right,FontFamily=new FontFamily("Consolas"),FontSize=14};
+            tb.TextChanged+=(o,e)=>{Change(f.id,tb.Text.Trim());mark();};tb.GotKeyboardFocus+=(o,e)=>tb.SelectAll();Right(row,tb,128);
+        }
+        var orig=Txt("原值  "+f.value,12,secondary);orig.TextAlignment=TextAlignment.Right;Right(row,orig,118);
+        string range=f.kind=="int"||f.kind=="float"?(f.min+" – "+f.max+(f.kind=="int"?"  整数":"")):"";
+        var label=Label(f.title,String.Join("   ·   ",new[]{f.note,range}.Where(x=>!String.IsNullOrEmpty(x))));
+        if(f.tpl!=null)Picture(row,f.tpl,f.icon);
+        label.ToolTip=f.source;row.Children.Add(label);mark();Body.Children.Add(outer);
+    }
+
+
+    Window Popup(string title,StackPanel content,int width=470){
+        var p=new Window{Title=title,Width=width,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,
+            Owner=w,ResizeMode=ResizeMode.NoResize,ShowInTaskbar=false,Foreground=w.Foreground,Background=w.Background,FontFamily=w.FontFamily,FontSize=14};
+        content.Margin=new Thickness(22);p.Content=content;p.Resources.MergedDictionaries.Add(view.Resources);return p;
+    }
+    void Batch(){
+        var list=Filtered().Where(f=>!String.IsNullOrEmpty(f.tag)).ToList();
+        if(!list.Any()){Info("当前筛选条件下没有可批量设置的字段。");return;}
+        var box=new StackPanel();var dlg=Popup("批量修改当前筛选结果",box);
+        var keys=new ComboBox{ItemsSource=list.Select(f=>f.tag).Distinct().ToList(),SelectedIndex=0};
+        var val=new TextBox{Margin=new Thickness(0,10,0,10)};var toggle=new ComboBox{ItemsSource=new[]{"开启","关闭"},SelectedIndex=0,Margin=val.Margin};
+        var desc=Txt("",13,secondary);
+        Func<List<Field>> targets=()=>list.Where(f=>f.tag==(string)keys.SelectedItem).ToList();
+        Action refresh=()=>{
+            var target=targets();var f=target[0];bool flag=f.kind=="bool";
+            val.Visibility=flag?Visibility.Collapsed:Visibility.Visible;toggle.Visibility=flag?Visibility.Visible:Visibility.Collapsed;
+            desc.Text="匹配 "+target.Count+" 项"+(flag?"":"   ·   范围 "+f.min+" – "+f.max);val.Text=f.value;
+        };
+        keys.SelectionChanged+=(s,e)=>refresh();refresh();
+        foreach(var ctrl in new FrameworkElement[]{keys,val,toggle,desc})box.Children.Add(ctrl);
+        var ok=Btn("加入待应用列表",()=>{string str=val.IsVisible?val.Text.Trim():(string)toggle.SelectedItem;
+            foreach(var f in targets())Change(f.id,str);dlg.Close();Render();},"Primary");ok.Margin=new Thickness(0,16,0,0);box.Children.Add(ok);dlg.ShowDialog();
+    }
+    void Presets(){
+        L("Intro").Text="可叠加方案，也可逐项微调。后选的方案会覆盖同一项的待应用值。";
+        var top=new DockPanel();
+        Right(top,Btn("载入方案",LoadPlan,null));Right(top,Btn("保存方案",SavePlan,null));
+        top.Children.Add(Label("本地规则  ·  "+d.fields.Count(f=>!f.id.StartsWith("p/"))+" 项","自定义方案只保存待应用的服务端设置，不包含角色和物品。"));
+        Body.Children.Add(Card(top,16));
+        Head("快捷方案");
+        var desc=new Dictionary<string,string>{{"轻松搜刮","散落和容器物资翻倍，保留搜刮标记"},{"新手练习","降低 AI 数量与难度，关闭首领"},{"首领挑战","开启首领，提高常规首领刷新率"},{"快速开局","缩短部署倒计时和 Scav 冷却"},{"慢速探索","延长战局，放慢时间并加强体能"},{"保留装备","关闭死亡时的装备和任务物品丢失"},{"省心保险","提高返还率，缩短保险返还时间"},{"自由交易","降低市场等级门槛，放宽商人限购"},{"极速建造","建造与制作时间调到 30 秒"},{"加速成长","提高技能与战局经验倍率"},{"晴日出击","只保留晴天天气权重"},{"恢复状态","补满当前角色的水分、能量与生命值"}};
+        var grid=new UniformGrid{Columns=3,Margin=new Thickness(0,0,-10,0)};
+        int num=0;
+        foreach(var kv in d.presets){
+            num++;var preset=kv;
+            var b=Btn("",()=>{foreach(var edit in preset.Value)Change(edit.Key,edit.Value);Info("已选择「"+preset.Key+"」。数值与当前一致的项目会自动跳过。");},null);
+            b.Margin=new Thickness(0,0,10,10);b.Height=96;b.Padding=new Thickness(14,9,14,8);b.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+            b.Background=Col("#192326");b.BorderBrush=Col("#2D3B40");
+            var v=new StackPanel();var line=new DockPanel();
+            var plus=Txt("＋",18,mint);Right(line,plus);
+            line.Children.Add(Txt(num.ToString("00")+"    "+kv.Key,15,white,true));v.Children.Add(line);
+            var help=Txt(desc[kv.Key],12,secondary);help.TextWrapping=TextWrapping.Wrap;help.LineHeight=19;help.Margin=new Thickness(0,4,0,0);help.Height=38;
+            v.Children.Add(help);b.Content=v;grid.Children.Add(b);
+        }
+        Body.Children.Add(grid);
+        AddHelp("效果受 SPT 与已安装模组影响。这里只修改本机离线数据，不需要保持工坊运行。");
+    }
+    void SavePlan(){
+        var values=draft.Where(k=>!k.Key.StartsWith("p/")).ToDictionary(k=>k.Key,k=>k.Value);
+        Fs.Check(values.Count>0,"请先调整服务端规则。角色数值和物品不写入方案。");
+        var panel=new StackPanel();var dlg=Popup("保存自定义方案",panel);
+        var name=new TextBox{Text="我的方案 "+DateTime.Now.ToString("MMdd-HHmmss"),Margin=new Thickness(0,12,0,16)};
+        panel.Children.Add(Txt("保存 "+values.Count+" 项到工坊的 Plans 目录"));panel.Children.Add(name);
+        panel.Children.Add(Btn("保存",()=>{
+            string filename=name.Text.Trim()+".sptplan";Fs.Name(filename);
+            string path=Fs.Safe(baseDir,"Plans\\"+filename);Fs.Guard(path);Directory.CreateDirectory(Path.GetDirectoryName(path));
+            Fs.Check(!Fs.Exists(path),"已存在同名方案，请换一个名字。");Fs.Write(path,values);dlg.Close();Info("已保存 "+filename);},"Primary"));
+        dlg.ShowDialog();
+    }
+    void LoadPlan(){
+        var dlg=new OpenFileDialog{Title="载入工坊方案",Filter="SPT 方案|*.sptplan",InitialDirectory=Directory.Exists(baseDir+"\\Plans")?baseDir+"\\Plans":baseDir};
+        if(dlg.ShowDialog(w)!=true)return;
+        var plan=Fs.Read<Dictionary<string,string>>(dlg.FileName);
+        Fs.Check(plan.Count>0 && plan.All(x=>fields.ContainsKey(x.Key)&&!x.Key.StartsWith("p/")&&x.Value!=null&&x.Value.Length<48),"方案包含不支持或不匹配的字段。");
+        foreach(var kv in plan)Change(kv.Key,kv.Value);Info("已载入 "+plan.Count+" 个设置。请预览确认。");
+    }
+    bool onlinePictures;
+    readonly SemaphoreSlim requests=new SemaphoreSlim(4);
+    readonly Dictionary<string,BitmapSource> pictures=new Dictionary<string,BitmapSource>();
+    readonly Dictionary<string,Task<BitmapSource>> loading=new Dictionary<string,Task<BitmapSource>>();
+    readonly HashSet<string> misses=new HashSet<string>();
+    readonly List<Action> visiblePictures=new List<Action>();
+    static BitmapSource DecodeIcon(Stream stream){
+        var image=new BitmapImage();image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;
+        image.DecodePixelWidth=154;image.StreamSource=stream;image.EndInit();image.Freeze();return image;
+    }
+    BitmapSource LocalImage(string path){
+        BitmapSource seen;if(pictures.TryGetValue(path,out seen))return seen;
+        try{
+            Fs.Guard(path);var info=new FileInfo(path);
+            if(!info.Exists || info.Length>1048576)return null;
+            using(var stream=File.OpenRead(path))return pictures[path]=DecodeIcon(stream);
+        }catch(Exception){return null;}
+    }
+    static BitmapSource FetchImage(string id){
+        if(!System.Text.RegularExpressions.Regex.IsMatch(id,@"\A[0-9a-f]{24}\z"))return null;
+        try{
+            var q=(System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://assets.tarkov.dev/"+id+"-base-image.png");
+            q.AllowAutoRedirect=false;q.Timeout=6000;q.ReadWriteTimeout=6000;q.UserAgent="SPT-Workshop/1.2";
+            q.CachePolicy=new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+            using(var reply=(System.Net.HttpWebResponse)q.GetResponse()){
+                if(reply.StatusCode!=System.Net.HttpStatusCode.OK || reply.ContentLength>1048576)return null;
+                using(var source=reply.GetResponseStream())using(var data=new MemoryStream()){
+                    var buf=new byte[8192];int n;
+                    while((n=source.Read(buf,0,buf.Length))>0){if(data.Length+n>1048576)return null;data.Write(buf,0,n);}
+                    if(data.Length<32)return null;
+                    var bytes=data.GetBuffer();
+                    if(BitConverter.ToString(bytes,0,8)!="89-50-4E-47-0D-0A-1A-0A")return null;
+                    for(int off=16;off<=20;off+=4){
+                        int side=System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(bytes,off));
+                        if(side<=0||side>2048)return null;
+                    }
+                    data.Position=0;return DecodeIcon(data);
+                }
+            }
+        }catch(Exception){return null;}
+    }
+    async Task<BitmapSource> RequestImage(string id,Image target){
+        await requests.WaitAsync();
+        try{
+            if(!onlinePictures||!target.IsLoaded)return null;
+            var pic=await Task.Run(()=>FetchImage(id));
+            if(pic==null)misses.Add(id);
+            else{
+                if(pictures.Count>=320)pictures.Clear();
+                pictures[id]=pic;
+            }
+            return pic;
+        }finally{requests.Release();}
+    }
+    void ShowImage(Image img,BitmapSource bmp,string note){
+        img.Source=bmp;img.Opacity=1;
+        var placeholder=img.Parent as Grid;
+        if(placeholder!=null && placeholder.Children.Count==2 && placeholder.Children[0] is TextBlock)
+            placeholder.Children[0].Visibility=Visibility.Collapsed;
+        img.ToolTip=new ToolTip{Content=new StackPanel{Children={new Image{Source=bmp,Width=160,Height=106,Stretch=Stretch.Uniform},
+            new TextBlock{Text=note,Foreground=Col("#F2DFC6"),HorizontalAlignment=HorizontalAlignment.Center,FontSize=12}}},Background=Col("#202B2E"),BorderBrush=Col("#485C60")};
+    }
+    async void LoadImage(Image img,string id){
+        if(!onlinePictures||misses.Contains(id))return;
+        try{
+            BitmapSource value;
+            if(!pictures.TryGetValue(id,out value)){
+                Task<BitmapSource> work;
+                if(!loading.TryGetValue(id,out work))loading[id]=work=RequestImage(id,img);
+                value=await work;
+                if(loading.ContainsKey(id)&&loading[id]==work)loading.Remove(id);
+            }
+            if(onlinePictures&&img.IsLoaded&&value!=null)ShowImage(img,value,"物品参考图 · Tarkov.dev");
+        }catch(Exception){misses.Add(id);}
+    }
+    void Picture(DockPanel row,string id,string icon,bool popup=false){
+        if(id==null||!System.Text.RegularExpressions.Regex.IsMatch(id,@"\A[0-9a-f]{24}\z"))return;
+        var img=new Image{Stretch=Stretch.Uniform,Margin=new Thickness(3)};
+        var frame=new Border{Background=Col("#313D40"),Width=popup?108:68,Height=popup?74:46,CornerRadius=new CornerRadius(5),Child=img,Margin=new Thickness(0,0,13,0)};
+        DockPanel.SetDock(frame,Dock.Left);row.Children.Add(frame);
+        var custom=LocalImage(Path.Combine(baseDir,"Icons",id+".png"));
+        if(custom!=null){ShowImage(img,custom,"本地物品图");return;}
+        BitmapSource category=null;
+        if(icon!=null && System.Text.RegularExpressions.Regex.IsMatch(icon,@"\A[0-9a-f]{24}\.png\z"))
+            category=LocalImage(Path.Combine(engine.Game,@"SPT_Runtime\SPT_Data\images\handbook",icon));
+        if(category!=null){ShowImage(img,category,"物品分类图");img.Opacity=.77;}
+        else{frame.Child=null;frame.Child=new Grid{Children={Txt("   暂无图",11,secondary),img}};}
+        if(!onlinePictures)return;
+        bool started=false;
+        Action activate=()=>{
+            if(started || !img.IsLoaded || !img.IsVisible || !onlinePictures)return;
+            if(!popup){
+                var scroll=F<ScrollViewer>("Scroll");
+                if(!scroll.IsAncestorOf(img))return;
+                double y=img.TranslatePoint(new Point(0,0),scroll).Y;
+                if(y>scroll.ActualHeight+40 || y < -90)return;
+            }
+            started=true;LoadImage(img,id);
+        };
+        if(!popup)visiblePictures.Add(activate);
+        img.Loaded+=(s,e)=>activate();
+    }
+    void SwitchPictures(){
+        if(!onlinePictures&&!Ask("开启本次使用的联网实物图？\n\n将按需向 assets.tarkov.dev 请求可见物品的模板 ID 对应的图片。不会上传存档、角色名或本地路径。图片仅在内存中保留，网络不可用或缺图时仍可用分类图。"))return;
+        onlinePictures=!onlinePictures;misses.Clear();Render();
+    }
+    void ResetOrders(){
+        draft.Clear();cart.Clear();mailCart.Clear();remove.Clear();mailText=defaultText;mailHours=48;
+    }
+    object Mail(){return mailCart.Count==0?null:new{text=mailText,hours=mailHours,items=mailCart};}
+    object Query(string cmd,string digest=null){
+        return new{cmd,who=d.who,fp=d.fp,values=draft,cart,remove,mail=Mail(),digest};
+    }
+    void Letter(){
+        var line=new DockPanel();
+        var hours=new ComboBox{ItemsSource=new[]{"24 小时","48 小时","72 小时","7 天","30 天"},SelectedIndex=Array.IndexOf(new[]{24,48,72,168,720},mailHours)};
+        hours.SelectionChanged+=(sender,args)=>{if(hours.SelectedIndex>=0){mailHours=new[]{24,48,72,168,720}[hours.SelectedIndex];Status();}};
+        Right(line,hours,104);Right(line,Txt("领取期限",12,secondary));
+        var body=new TextBox{Text=mailText,MaxLength=240,ToolTip="邮件正文，最多 240 字，添加附件后可预览"};
+        body.TextChanged+=(sender,args)=>{mailText=body.Text;Status();};
+        line.Children.Add(body);
+        var head=new DockPanel{Margin=new Thickness(0,0,0,9)};
+        Right(head,Btn("重置邮件",()=>{
+            if((UnattachedLetter || mailCart.Any()) && Ask("仅清空这封邮件的正文、期限设置和附件？")){
+                mailCart.Clear();mailText=defaultText;mailHours=48;Render();
+            }
+        }));
+        Right(head,Btn("随机补给",()=>{
+            var pool=d.catalog.Where(i=>String.IsNullOrEmpty(i.reason)&&new[]{"急救包","食物","饮品","贵重品","针剂","电子产品","医疗物资","收藏玩偶"}.Contains(i.cat)).OrderBy(i=>Guid.NewGuid()).Take(3).ToList();
+            if(!pool.Any()){Info("当前资料库没有匹配的补给物资。");return;}
+            foreach(var gift in pool)mailCart.Add(new Order{id=gift.id,qty=1});
+            Render();
+        },null));
+        head.Children.Add(Label("系统来信    /    "+mailCart.Count+" 组附件","先写正文，再从下方添加附件。随机补给会追加三件物品，可逐项撤下。"));
+        var panel=new StackPanel();panel.Children.Add(head);panel.Children.Add(line);
+        Body.Children.Add(Card(panel));
+    }
+    void Catalog(){
+        bool mail=page=="物资邮件";var basket=mail?mailCart:cart;
+        if(String.IsNullOrEmpty(d.stash)){L("Intro").Text="请先创建并选择可编辑的 PMC。";return;}
+        L("Intro").Text=mail?"给所选 PMC 留一封离线系统邮件，启动游戏后领取。发信时不占仓库格。":d.stash;
+        if(mail)Letter();
+        var choices=d.catalog.Where(i=>Matches(i.cat,i.name+" "+i.cat+" "+i.id+" "+i.keyword)).ToList();total=choices.Count;
+        if(current*pageSize>=total)current=0;
+        if(basket.Any()){
+            var basketHead=new DockPanel();
+            Right(basketHead,Btn(mail?"清空附件":"清空待添加",()=>{if(Ask("撤下这页所有待添加物品？")){basket.Clear();Render();}}));
+            basketHead.Children.Add(Txt(mail?"邮件附件":"待添加物品",13,mint,true));
+            Body.Children.Add(basketHead);
+            foreach(var order in basket){
+                var item=d.catalog.First(i=>i.id==order.id);var line=new DockPanel();
+                Right(line,Btn("撤下",()=>{basket.Remove(order);Render();}));
+                Picture(line,item.id,item.icon);
+                line.Children.Add(Txt(item.name+"    × "+order.qty.ToString("N0")+(order.fir?"    战局内发现":""),13,mint));Body.Children.Add(Card(line));
+            }
+        }
+        Head("匹配 "+total+" 种    /    可"+(mail?"附加 ":"添加 ")+choices.Count(i=>String.IsNullOrEmpty(i.reason))+" 种    ·    "+(mail?"单封邮件最多 80 堆":"仅使用底部完整空行，按上限拆堆")+"    ·    "+(onlinePictures?"缺图时显示分类图":"当前显示本地图片和分类图"));
+        foreach(var x in choices.Skip(current*pageSize).Take(pageSize)){
+            var item=x;var r=new DockPanel();bool allowed=String.IsNullOrEmpty(x.reason);
+            var add=Btn(allowed?(mail?"＋ 附件":"＋ 添加"):"仅查询",()=>OrderItem(item,mail),null);
+            add.IsEnabled=allowed;Right(r,add,90);
+            Right(r,Txt(x.cat,12,secondary),96);Picture(r,x.id,x.icon);
+            var label=Label(x.name,allowed?(x.w+" × "+x.h+" 格    ·    单堆上限 "+x.stack.ToString("N0")+(String.IsNullOrEmpty(x.note)?"":"    ·    "+x.note)):x.reason);
+            label.ToolTip=x.id;label.Children[0].SetValue(FrameworkElement.ToolTipProperty,x.name+"\n"+x.id);
+            r.Children.Add(label);Body.Children.Add(Card(r));
+        }
+    }
+    void OrderItem(Item item,bool mail){
+        var panel=new StackPanel();var dlg=Popup(mail?"添加邮件附件":"添加仓库物品",panel,525);
+        var top=new DockPanel();Picture(top,item.id,item.icon,true);
+        top.Children.Add(Label(item.name,"单堆上限 "+item.stack.ToString("N0")+"，超出后自动拆堆。"));
+        panel.Children.Add(top);
+        var tb=new TextBox{Text=item.cat=="货币"?item.stack.ToString():"1",Margin=new Thickness(0,15,0,12)};
+        var fir=new CheckBox{Content="标记为战局内发现",Foreground=Col(white),Visibility=item.cat=="货币"?Visibility.Collapsed:Visibility.Visible};
+        panel.Children.Add(tb);panel.Children.Add(fir);
+        var ok=Btn(mail?"加入邮件附件":"加入待应用列表",()=>{
+            int qty;int limit=mail?80:300;Fs.Check(int.TryParse(tb.Text.Trim(),out qty)&&qty>0&&qty<=(long)item.stack*limit,"请输入正整数，单次最多 "+limit+" 堆。");
+            (mail?mailCart:cart).Add(new Order{id=item.id,qty=qty,fir=fir.IsChecked==true});dlg.Close();Render();},"Primary");
+        ok.Margin=new Thickness(0,18,0,0);panel.Children.Add(ok);dlg.ContentRendered+=(s,e)=>{tb.Focus();tb.SelectAll();};dlg.ShowDialog();
+    }
+    void Removals(){
+        L("Intro").Text="删除整件或整堆，含配件和容器内容。只减少数量请到「仓库管理」。装备栏不参与。";
+        var choices=d.stock.Where(i=>(!only||remove.Contains(i.uid))&&Matches(i.cat,i.name+" "+i.id+" "+i.pos)).ToList();
+        total=choices.Count;if(current*pageSize>=total)current=0;
+        Head("匹配 "+total+" 组    ·    已选 "+remove.Count+" 组    ·    确认前请核对预览中的全部内容");
+        foreach(var x in choices.Skip(current*pageSize).Take(pageSize)){
+            var r=new DockPanel();var item=x;bool active=remove.Contains(x.uid);
+            var b=Btn(active?"撤下":"移除",()=>{
+                double offset=F<ScrollViewer>("Scroll").VerticalOffset;
+                if(active)remove.Remove(item.uid);
+                else{
+                    if(item.children>0&&!Ask("选择移除「"+item.name+"」及其 "+item.children+" 项配件或内容物？\n\n预览会列出每一项，确认写入后才生效。"))return;
+                    remove.Add(item.uid);
+                }
+                Render();F<ScrollViewer>("Scroll").ScrollToVerticalOffset(offset);
+            },null);
+            b.Foreground=Col(active?mint:"#FAB6AA");b.IsEnabled=String.IsNullOrEmpty(x.reason);Right(r,b,86);
+            Right(r,Txt("× "+x.qty.ToString("N0"),13,secondary),86);
+            Picture(r,x.id,x.icon);
+            r.Children.Add(Label(x.name,x.pos+(x.children>0?"    ·    内含 "+x.children+" 项":"")+(b.IsEnabled?"":"    ·    "+x.reason)));
+            var box=Card(r);if(active)box.BorderBrush=Col("#C47859");Body.Children.Add(box);
+        }
+    }
+    void History(){
+        L("Intro").Text="以下显示仍可追溯的批次。同一批次中的角色和服务端规则可分开撤销。";
+        if(!String.IsNullOrEmpty(d.warning))AddHelp(d.warning);
+        if(d.pending){
+            AddHelp("检测到尚未完成的文件操作。请退出游戏、启动器和服务端，再在本页恢复。");
+            Body.Children.Add(Btn("处理上次中断",()=>Undo("recovery",false),"Primary"));return;
+        }
+        foreach(string n in new[]{"服务端","角色"}){
+            var r=new DockPanel();bool server=n=="服务端";int count=d.history.Count(x=>x.side==n);string target=server?"rules":d.who;
+            if(server){
+                var all=Btn("还原全部规则",()=>Undo(target,true),null);all.IsEnabled=count>0;Right(r,all);
+            }else Right(r,Btn("查看存档备份",()=>openSaves(SelectedUser),null));
+            var one=Btn("撤销最近一次",()=>Undo(target,false),null);one.IsEnabled=count>0;Right(r,one);
+            r.Children.Add(Label(n+"   ·   "+count+" 次",server?"只还原本工具改动过的服务端规则。":"有新进度时可在「模组管理 → 还原与存档」中选择还原点。"));Body.Children.Add(Card(r));
+        }
+        AddHelp("还原前会逐个核对文件。文件被游戏或其他工具改写后，工坊会停止覆盖。还原规则不会撤销已经结算的物品或任务奖励。");
+        if(!d.history.Any()){Head("尚无已应用的修改");return;}
+        foreach(var x in d.history){
+            var r=new DockPanel();Right(r,Txt(x.count+" 项  /  "+x.files+" 个文件",12,mint));r.Children.Add(Label(x.side+"     "+x.when,x.info));Body.Children.Add(Card(r));
+        }
+    }
+    async void Undo(string side,bool whole){
+        if(PendingCount>0){Info("请先处理修改和邮件草稿。");return;}
+        string desc=side=="recovery"?"处理上次中断操作":side=="rules"?(whole?"还原本工具对服务端的全部改动":"撤销最近一次服务端修改"):"撤销当前角色最近一次工坊修改";
+        if(!Ask("确认"+desc+"？\n\n请先退出游戏、启动器和服务端。遇到外部改动时会停止写入。"))return;
+        Wait(true,"正在核对并还原");
+        try{
+            await Task.Run(()=>Call(new{cmd=side=="recovery"?"recover":"undo",who=d.who??"",side,whole},true,null,side=="recovery"));
+        }catch(Exception ex){Wait(false);Fail(ex);if(File.Exists(baseDir+"\\pending.json"))Load("");return;}
+        Wait(false);Load(d.who??"","已完成操作。");
+    }
+    Window Review(Data plan){
+        var box=new StackPanel();var dialog=Popup("预览修改",box,780);
+        box.Children.Add(Label("确认 "+plan.changes.Length+" 项修改  ·  "+plan.count+" 个文件",plan.character?"角色  "+d.users[d.who]+"    ·    添入 "+plan.stacks+" 堆    ·    移除 "+plan.removed+" 项（含配件）    ·    邮件 "+plan.mailed+" 堆":"左侧为当前值，右侧为待写入值。"));
+        var stack=new StackPanel();var sv=new ScrollViewer{Content=stack,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,MaxHeight=Math.Min(340,SystemParameters.WorkArea.Height-275),Margin=new Thickness(0,15,0,12)};
+        foreach(var change in plan.changes){
+            var r=new DockPanel();Right(r,Txt(change.@new,13,mint,true),133);Right(r,Txt("→",13,secondary),20);
+            Right(r,Txt(change.old,13,secondary),88);
+            var title=Txt(change.name,13,change.name.StartsWith("移除")||change.name.Contains("└")?"#F8B9AB":white);
+            title.TextWrapping=TextWrapping.Wrap;
+            r.Children.Add(title);r.ToolTip=change.file;stack.Children.Add(Card(r,10));
+        }
+        box.Children.Add(sv);
+        var explain=Txt(plan.character?"将先为当前角色创建一个小型存档还原点，相同内容不会重复备份。只修改列表所示的规则和角色数据。":"只修改列表所示服务端规则。撤销记录保存改动片段，不复制游戏目录。",13,secondary);
+        explain.TextWrapping=TextWrapping.Wrap;explain.LineHeight=21;box.Children.Add(explain);
+        var panel=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,16,0,0)};
+        panel.Children.Add(Btn("返回编辑",()=>dialog.Close()));
+        var ok=Btn("确认写入",()=>dialog.DialogResult=true,"Primary");ok.Margin=new Thickness(12,0,0,0);
+        panel.Children.Add(ok);box.Children.Add(panel);return dialog;
+    }
+    async void Preview(){
+        if(UnattachedLetter && !Ask("这封邮件没有附件。继续应用其他修改将丢弃邮件草稿，确认继续？"))return;
+        Wait(true,"正在验证修改和还原记录");
+        try{
+            Data plan=await Task.Run(()=>Call(Query("preview")));
+            Wait(false);
+            if(Review(plan).ShowDialog()!=true)return;
+            Wait(true,"正在写入并逐项校验");
+            await Task.Run(()=>Call(Query("apply",plan.digest),true,plan.character?d.who:null));
+            string recipient=d.who;
+            ResetOrders();stale=true;
+            Page(page);
+            Wait(false);Load(recipient,"已写入 "+plan.changes.Length+" 项修改。下次启动 SPT 时生效，可在「历史与还原」中撤销。");
+        }catch(Exception ex){Wait(false);Fail(ex);if(File.Exists(baseDir+"\\pending.json"))Load("");}
+    }
+
+
+    internal void Verify(Action<string> frame){
+        Fs.Check(check,"非检查模式不可执行检查");
+        Set(Call(new{cmd="load",who=""}));
+        Fs.Check(!d.pending,"有未处理的中断");
+        foreach(var name in menu.Keys.ToArray()){
+            Page(name);
+            if(name=="快捷方案")frame("studio");
+            if(name=="角色属性")frame("character");
+            if(name=="物品目录")frame("catalog");
+            if(name=="物资邮件")frame("mail");
+            if(name=="仓库移除")frame("remove");
+        }
+        var target=d.fields.First(x=>x.id=="weather/acceleration");
+        Change(target.id,target.value=="2"?"3":"2");
+        Page("时间与天气");frame("draft");
+        var plan=Call(Query("preview"));
+        Fs.Check(plan.changes.Length>0 && plan.digest!=null,"预览验证失败");
+        w.ShowInTaskbar=false;w.ShowActivated=false;w.Opacity=0;w.Show();
+        var review=Review(plan);review.Opacity=0;review.ShowActivated=false;review.Show();review.UpdateLayout();review.Close();w.Hide();
+        File.WriteAllText(Path.Combine(home,@"checks\editor.txt"),"Fields="+d.fields.Length+", catalog="+d.catalog.Length+", preset count="+d.presets.Count+", preview changes="+plan.changes.Length);
+    }
+ }
+}

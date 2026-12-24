@@ -1,0 +1,102 @@
+﻿// Compiled only into checks/IntegratedTests.exe and run in a disposable fixture.
+using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+namespace Harbor {
+    class SingleWindowTest {
+        [STAThread]
+        static int Main(){
+            Console.OutputEncoding=new UTF8Encoding(false);
+            bool owner;
+            using(var gate=new Mutex(true,@"Local\SPTLocalManager-48982",out owner)){
+                if(!owner)return 2;
+                var application=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
+                application.Dispatcher.BeginInvoke(new Action(()=>App.Exercise(application)));
+                return application.Run();
+            }
+        }
+    }
+    partial class App {
+        internal static async void Exercise(Application app){
+            var ui=new App();
+            int result=1;
+            try{
+                string parent=Path.GetDirectoryName(ui.home);
+                Fs.Check(Path.GetFileName(parent).StartsWith("工坊 首次运行 ") && File.ReadAllText(Path.Combine(parent,@"首发 游戏\BepInEx\plugins\sptushonka\SPTushonka.Core.dll"))=="fixture","mock fixture required");
+                ui.Init();
+                Fs.Check(ui.e.Game==Path.Combine(parent,"首发 游戏") && !File.Exists(Path.Combine(ui.home,"SPT-Tuner.exe")),"wrong test path");
+                ui.w.ShowInTaskbar=false;ui.w.ShowActivated=false;
+                ui.B("Workshop").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                for(int tick=0;tick<150 && ui.EditorBusy;tick++)await Task.Delay(100);
+                Fs.Check(ui.studio!=null && !ui.EditorBusy && ui.editing,"editor failed to initialize");
+                var instance=ui.studio;
+                var id=new string('a',24)+".json";
+                Fs.Check(instance.SelectedUser==id,"expected mock profile missing");
+                var save=Path.Combine(ui.e.ProfileDir,id);
+                string before=Fs.Digest(save);
+                instance.StageFixture();
+                ui.B("ModMode").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Fs.Check(!ui.editing && ui.DraftCount==4,"draft, item cart or mail lost");
+                ui.B("Workshop").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Fs.Check(ui.studio==instance && ui.DraftCount==4 && Application.Current.Windows.Count==1,"not a shared window");
+                Console.WriteLine("PASS same window preserves settings and item cart, no separate tuner present");
+                await instance.ApplyFixture();
+                Fs.Check(Fs.Digest(save)!=before,"fixture not written");
+                ui.OpenSaves(id);
+                Fs.Check(ui.PlayerId()==id && ui.page==2 && ui.points.Count==1 && ui.points[0].Hash==before,"backup missing from recovery");
+                Console.WriteLine("PASS shared manager lock, profile write and pre-edit backup available on recovery page");
+                ui.SwitchMode(true);
+                await instance.UndoFixture();
+                Fs.Check(Fs.Digest(save)==before && !ui.e.TunerInterrupted && !ui.e.Interrupted,"undo incomplete");
+                Console.WriteLine("PASS independent profile and server undo from same application");
+                result=0;
+            }catch(Exception ex){Console.Error.WriteLine(ex);}
+            finally{
+                ui.preview=true;
+                app.Shutdown(result);
+            }
+        }
+    }
+    internal partial class Studio {
+        internal void StageFixture(){
+            Page("物资邮件");
+            mailText="附件待选";
+            Status();
+            Fs.Check(PendingCount==1 && !B("Preview").IsEnabled && B("Clear").IsEnabled && Mail()==null,"unattached draft was lost or sendable");
+            ResetOrders();
+            Fs.Check(PendingCount==0,"letter reset left a draft");
+            Page("角色属性");
+            Change("p/characters.pmc.Info.Level","3");
+            Change("weather/acceleration","3");
+            cart.Add(new Order{id="5449016a4bdc2d6f028b456f",qty=1100000});
+            mailCart.Add(new Order{id="5449016a4bdc2d6f028b456f",qty=888});
+            Page("物资邮件");
+            Status();
+        }
+        internal async Task ApplyFixture(){
+            Fs.Check(!check && Count==4 && page=="物资邮件","wrong shared page");
+            var plan=await Task.Run(()=>Call(Query("preview")));
+            Fs.Check(plan.character && plan.stacks==2 && plan.mailed==1,"missing changes");
+            await Task.Run(()=>Call(Query("apply",plan.digest),true,d.who));
+            Set(await Task.Run(()=>Call(new{cmd="load",who=d.who})));
+            Fs.Check(Count==0 && d.history.Length==2 && d.stock.Length==2,"history excluded applied batch");
+            Page("仓库移除");
+            remove.Add(d.stock.First().uid);
+            plan=await Task.Run(()=>Call(Query("preview")));
+            Fs.Check(plan.removed==1 && plan.mailed==0,"incorrect deletion or stale mail");
+            ResetOrders();
+            Fs.Check(Count==0,"fixture did not clear staged removal");
+            Console.WriteLine("PASS mail with independent attachments, draft reset and removal preview");
+        }
+        internal async Task UndoFixture(){
+            foreach(var side in new[]{d.who,"rules"}){
+                await Task.Run(()=>Call(new{cmd="undo",who=d.who,side,whole=false},true));
+            }
+        }
+    }
+}

@@ -23,3 +23,6 @@
 !/docs/
 !/docs/guide.txt
 !/docs/*.md
+!/docs/screenshots/
+!/docs/screenshots/mod-library.png
+!/docs/screenshots/quick-presets.png

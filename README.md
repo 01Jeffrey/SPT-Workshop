@@ -2,7 +2,21 @@
 
 **为 SPT 5.0.0 / EFT 48982 制作的中文 Windows 桌面工具。** 在同一窗口管理模组、调整离线规则、整理仓库，或给自己的 PMC 留一封带物资的系统邮件。写入前可逐项预览，角色与服务端规则可分别撤销。
 
-[使用和还原指南](docs/guide.txt) · [构建与测试](docs/BUILD.md) · [数据与还原机制](docs/DATA.md) · [参与开发](CONTRIBUTING.md) · [MIT](LICENSE)
+[下载 Windows 版](https://github.com/01Jeffrey/SPT-Workshop/releases/latest) · [使用和还原指南](docs/guide.txt) · [构建与测试](docs/BUILD.md) · [数据与还原机制](docs/DATA.md) · [参与开发](CONTRIBUTING.md) · [MIT](LICENSE)
+
+## 实机界面
+
+### 模组库
+
+将 ZIP、DLL 或模组文件夹拖进窗口，按服务端、客户端或双端筛选。新导入的模组默认停用，启动前可以在窗口底部核对将加载的模组数量。
+
+![SPT 工坊模组库，展示模组导入区、分类筛选和启动控件](docs/screenshots/mod-library.png)
+
+### 修改器 · 快捷方案
+
+在同一窗口切换到修改器，选择「新手练习」降低 AI 难度，再叠加「慢速探索」延长战局。点击「预览修改」核对每项变化，确认后才会写入。
+
+![SPT 工坊修改器，展示 12 个快捷方案、保存与载入方案及预览修改按钮](docs/screenshots/quick-presets.png)
 
 ## 使用场景
 
